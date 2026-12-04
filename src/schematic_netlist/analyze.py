@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from .circuit import Circuit, build_circuit
-from .netlist import extract_design
+from .netlist import ExtractionCancelled, extract_design
 from .netlist_export import write_json_netlist, write_text_netlist
 from .report_excel import write_report
 from .spice import write_spice
@@ -32,6 +32,11 @@ class Result:
     circuit: Circuit
     files: list[Path] = field(default_factory=list)
 
+    @property
+    def log(self) -> list[str]:
+        """The engine log file's lines: the circuit log, then every warning and note."""
+        c = self.circuit
+        return c.log + [""] + [f"[{w.level}] " + (f"page {w.page}: " if w.page else "") + w.text for w in c.warnings]
 
 def analyze_pdf(
     pdf_path: str | Path,
@@ -52,6 +57,8 @@ def analyze_pdf(
     say(None, "work", "classifying parts and checking the circuit")
     circuit = build_circuit(design, pdf_path.name)
     say(None, "done", f"{len(circuit.parts)} parts, {len(circuit.nets)} nets, {len(circuit.warnings)} warnings")
+    if cancel_check is not None and cancel_check():
+        raise ExtractionCancelled()
     out_dir.mkdir(parents=True, exist_ok=True)
     res = Result(circuit)
 
@@ -71,6 +78,5 @@ def analyze_pdf(
     if "netlist" in outputs:
         put(out_dir / f"{name}_netlist.txt", write_text_netlist(circuit, name))
         put(out_dir / f"{name}_netlist.json", write_json_netlist(circuit, name))
-    log = circuit.log + [""] + [f"[{w.level}] " + (f"page {w.page}: " if w.page else "") + w.text for w in circuit.warnings]
-    put(out_dir / f"{name}_engine_log.txt", "\n".join(log) + "\n")
+    put(out_dir / f"{name}_engine_log.txt", "\n".join(res.log) + "\n")
     return res

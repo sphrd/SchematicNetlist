@@ -26,8 +26,13 @@ EXCLUDE_MODULES = ["PIL._avif"]
 SPEC = """
 from PyInstaller.utils.hooks import collect_all
 datas, binaries, hidden = [], [], []
+# OCR runs on onnxruntime: leave out RapidOCR's other backends and onnxruntime's onnx-based tools (they
+# need packages we don't ship: TensorRT, PyTorch, Paddle, MNN, OpenVINO, onnx)
+OTHER_OCR = tuple("rapidocr.inference_engine." + e for e in ("mnn", "openvino", "paddle", "pytorch", "tensorrt"))
+SKIP = OTHER_OCR + ("onnxruntime.quantization", "onnxruntime.backend")
+keep = lambda name: not any(name == s or name.startswith(s + ".") for s in SKIP)
 for pkg in ("tkinterdnd2", "rapidocr", "onnxruntime"):  # rapidocr: config.yaml + the .onnx models
-    d, b, h = collect_all(pkg)
+    d, b, h = collect_all(pkg, filter_submodules=keep)
     datas, binaries, hidden = datas + d, binaries + b, hidden + h
 a = Analysis([{script!r}], datas=datas + [({assets!r}, "schematic_netlist/assets")],
              binaries=binaries, hiddenimports=hidden, excludes={excludes!r})

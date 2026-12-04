@@ -23,9 +23,11 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .netlist import PINNUM_RE, REFDES_RE, VALUE_RE, Component, Design, Grid, Word, _bbox_gap
+from .netlist import (  # noqa: F401 -- REF_PARTS, refdes_parts, classify: part kinds live in the engine
+    PINNUM_RE, REF_PARTS, REFDES_RE, VALUE_RE, Component, Design, Grid, Word, _bbox_gap, classify, find_switch_arrays,
+    kind_conflict, refdes_parts,
+)
 
-REF_PARTS = re.compile(r"^([A-Z]+)(\d+)(?:[_-](\d+))?([A-Z]{1,4})?$")
 # 10k, 4k7, 100n, 100nF, 2.2uF, 0R, 1R0, 10m, 1%, 1/4W, 100 ...
 VALUE_WORD_RE = re.compile(
     r"^(?:\d+(?:\.\d+)?\s*[pnuµmkKMGR]?(?:F|H|Ω|ohm|OHM|R|V|W|A|Hz|HZ|MHz|MHZ|kHz|KHZ)?\d*"
@@ -44,35 +46,6 @@ RAIL_MIN_TERMS = 50  # a net with at least this many pins is a rail even without
 RAIL_P99_FACTOR = 5  # ... when it is also this many times bigger than the document's 99th-percentile net
 VALUE_GAP = 12.0  # max gap between a part body and its value / part-number text (pt at reference scale)
 
-# refdes prefix -> kind. Longer prefixes first so "RN" wins over "R".
-_PREFIX_KINDS: list[tuple[str, set[str]]] = [
-    ("resistor network", {"RN", "RA", "RP"}),
-    ("thermistor/varistor", {"RT", "RV", "TH", "NTC", "PTC", "VR", "VDR"}),
-    ("ferrite bead", {"FB", "FL", "BLM", "EMI"}),
-    ("diode", {"D", "LED", "Z", "ZD", "CR", "VD", "DZ"}),
-    ("transistor (BJT)", {"Q"}),
-    ("MOSFET", {"M"}),
-    ("IC", {"U", "IC", "A", "N", "AR", "OP"}),
-    ("relay", {"K", "RLY", "RL", "RY"}),
-    ("connector", {"J", "P", "CN", "CON", "X", "XS", "XP", "PL", "SK", "H", "HDR"}),
-    ("jumper", {"JP", "JMP", "W", "LK"}),
-    ("switch", {"SW", "S"}),
-    ("fuse", {"F", "FU"}),
-    ("test point", {"TP"}),
-    ("fiducial", {"FID", "FD"}),
-    ("mechanical", {"MH", "MTG", "MP"}),
-    ("crystal", {"Y", "XTAL", "XT"}),
-    ("transformer", {"T", "TR"}),
-    ("battery", {"BT", "B"}),
-    ("source", {"V", "I"}),
-    ("resistor", {"R"}),
-    ("capacitor", {"C"}),
-    ("inductor", {"L"}),
-]
-_KIND_OF_PREFIX = {p: k for k, ps in _PREFIX_KINDS for p in ps}
-# an unknown multi-letter prefix (CP, CTC, RTC ...) falls back to its first letter
-_KIND_OF_LETTER = {"R": "resistor", "C": "capacitor", "L": "inductor", "D": "diode", "Q": "transistor (BJT)",
-                   "U": "IC", "K": "relay", "J": "connector", "F": "fuse", "Y": "crystal"}
 TWO_PIN_KINDS = {"resistor", "capacitor", "inductor", "ferrite bead", "fuse", "jumper", "diode", "relay coil", "source", "battery"}
 VALUE_KINDS = TWO_PIN_KINDS | {"resistor network", "thermistor/varistor", "crystal", "switch"}
 
@@ -145,54 +118,6 @@ class Circuit:
 
 
 # --------------------------------------------------------------------------- classification
-def refdes_parts(refdes: str) -> tuple[str, int, Optional[str], Optional[str]]:
-    m = REF_PARTS.match(refdes)
-    if not m:
-        return re.sub(r"[^A-Z].*$", "", refdes) or refdes, -1, None, None
-    return m.group(1), int(m.group(2)), m.group(3), m.group(4)
-
-
-def classify(c: Component) -> tuple[str, str]:
-    """(kind, prefix) of a symbol cluster from its first refdes and its drawn shape."""
-    refdes = c.refdes[0] if c.refdes else ""
-    prefix = refdes_parts(refdes)[0] if refdes else ""
-    kind = _KIND_OF_PREFIX.get(prefix)
-    if not REF_PARTS.match(refdes) and re.search(r"(?:^|_)TP(?:\d|_|$)", refdes):
-        kind = "test point"  # free-form names such as TP_REF_1 (the prefix letter means nothing)
-    if kind is None and len(prefix) > 2:
-        # an unknown long prefix starting with a known multi-letter one (THERM -> TH)
-        known = [p for p in _KIND_OF_PREFIX if len(p) > 1 and prefix.startswith(p)]
-        if known:
-            kind = _KIND_OF_PREFIX[max(known, key=len)]
-    if kind is None:
-        kind = _KIND_OF_LETTER.get(prefix[:1], "unknown")
-    n = len(c.terminals)
-    blade = not c.is_box and 1 <= c.shape.get("D", 0) <= 2  # one slanted stroke: a contact, not a zigzag resistor
-    if kind == "relay":
-        if c.is_zigzag:
-            return "resistor", prefix  # RL / RY also name load resistors; the drawn zigzag decides
-        if c.is_diode:
-            return "relay coil", prefix  # LED of a solid-state relay: its control side
-        if blade and n >= 2:
-            return "relay contact", prefix
-        if c.is_coil or (not c.is_box and n == 2):
-            return "relay coil", prefix
-        return "relay", prefix
-    if kind in ("unknown", "connector") and blade and n >= 2:
-        return "switch", prefix
-    if kind == "unknown" and c.is_coil:
-        return "inductor", prefix
-    if kind == "unknown" and c.is_zigzag:
-        return "resistor", prefix
-    if kind == "unknown" and c.is_diode:
-        return "diode", prefix
-    if kind == "unknown" and c.is_box and n >= 3:
-        return "block", prefix  # hierarchical block / sheet symbol
-    if kind in ("connector", "IC") and not c.is_box and n == 2 and prefix in ("P", "X"):
-        return "unknown", prefix  # a 2-pin P/X drawn as a plain symbol is rarely a connector
-    return kind, prefix
-
-
 def _shape_text(c: Component) -> str:
     return " ".join(f"{k}{v}" for k, v in sorted(c.shape.items()))
 
@@ -325,6 +250,10 @@ def build_circuit(d: Design, source: str = "") -> Circuit:
                 part.notes.append("drawn as a LED: control input of a solid-state relay")
         elif part.kind != kind and kind != "unknown":
             part.notes.append(f"drawn as {kind} on page {d.pages[pi].page}")
+        conflict = kind_conflict(c)
+        if conflict and conflict not in part.notes:
+            part.notes.append(conflict)
+            warnings.append(Warning_("warn", d.pages[pi].page, f"{c.name}: {conflict}"))
         part_of[(pi, ci)] = part
         pn = d.pages[pi]
         if pn.page not in part.pages:
@@ -433,5 +362,15 @@ def build_circuit(d: Design, source: str = "") -> Circuit:
         for x0, y0, x1, y1, n, kind in pn.ocr_regions
     ]
     log[3:3] = list(d.notes) + regions
+    rails = frozenset(g for g, labs in d.net_labels.items() if any(RAIL_RE.search(lab) for lab in labs))
+    for a in find_switch_arrays(d, rails):
+        pn = d.pages[a.page_idx]
+        names = [pn.components[ci].name or "?" for _pi, ci in a.switches]
+        net = ", ".join(sorted(d.net_labels.get(a.common, set()))[:2]) or "an unnamed net"
+        log.append(
+            f"page {pn.page}: multiplexer -- {a.size} switches ({', '.join(names[:8])}) drawn in a {a.orientation} "
+            f"on one shared net ({net}), each to its own output; "
+            + (f"confirmed by the text {a.confirms[:3]}" if a.confirms else "found from the drawing (no MUX text)")
+        )
     log.append(f"{sum(1 for w in warnings if w.level == 'warn')} warning(s), {sum(1 for w in warnings if w.level == 'info')} note(s)")
     return circuit

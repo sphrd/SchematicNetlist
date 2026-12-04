@@ -1,7 +1,8 @@
 """Desktop GUI: drop a schematic PDF, click one button, get the analysis files.
 
-Work runs on a background thread and reports back through a queue drained on the Tk main
-thread (widgets must only be touched there). Drag-and-drop needs the optional `tkinterdnd2`
+Each scan runs in its own process (appshell.JobProcess) and reports back through a queue drained on
+the Tk main thread (widgets must only be touched there), so the window never competes with the scan
+for Python's interpreter lock. Drag-and-drop needs the optional `tkinterdnd2`
 package; without it the Browse button still works.
 """
 from __future__ import annotations
@@ -9,10 +10,12 @@ from __future__ import annotations
 import contextlib
 import os
 import queue
+import re
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from pathlib import Path
 from typing import Optional
@@ -47,6 +50,19 @@ APP_INFO = appshell.AppInfo(
     icon_png=ICON.with_suffix(".png"),
 )
 RUN_TEXT = "Analyze schematic"
+# The log box does not wrap: a wrapped long line slows Tk steeply (10,000 characters ~0.1 s per update,
+# 50,000 ~1 s). Unwrapped, scrolling sideways still costs ~0.3 s at 20,000 characters and ~5 s at 100,000
+# (21 ms at 5,000), so lines longer than LOG_LINE_MAX are cut; the engine log file keeps the full text.
+LOG_LINE_MAX = 5000
+LOG_MAX_LINES = 5000
+
+
+def _log_display(text: str) -> str:
+    return "\n".join(
+        line if len(line) <= LOG_LINE_MAX
+        else f"{line[:LOG_LINE_MAX]} ... [{len(line) - LOG_LINE_MAX:,} more characters in the engine log file]"
+        for line in text.split("\n")
+    )
 OUTPUT_LABELS = {
     "excel": "Excel analysis report (<name>_analysis.xlsx)",
     "spice": "HSPICE netlist (<name>.sp)",
@@ -111,14 +127,16 @@ def _paint_round_rect(canvas: tk.Canvas, w: int, h: int, r: int, fill: str, outl
     canvas.tag_lower("shape")
 
 
-def _pill_image(color: str, width: int = 10, thickness: int = 6, height: int = 20) -> ImageTk.PhotoImage:
+def _pill_image(color: str, width: int = 10, thickness: int = 6, height: int = 20,
+                horizontal: bool = False) -> ImageTk.PhotoImage:
     s = 4
     img = Image.new("RGBA", (width * s, height * s), (0, 0, 0, 0))
     x0 = (width - thickness) * s // 2
     ImageDraw.Draw(img).rounded_rectangle(
         (x0, 0, x0 + thickness * s - 1, height * s - 1), radius=thickness * s // 2, fill=color
     )
-    return ImageTk.PhotoImage(img.resize((width, height), Image.LANCZOS))
+    img = img.resize((width, height), Image.LANCZOS)
+    return ImageTk.PhotoImage(img.transpose(Image.Transpose.ROTATE_90) if horizontal else img)
 
 
 class _RoundedBox(tk.Canvas):
@@ -261,42 +279,128 @@ def _warn_read_only(path: Path) -> None:
     )
 
 
-class _SpinnerOverlay(tk.Frame):
-    """Full-window busy overlay: spinner, live status text, a live list of what the engine is reading
-    and finding page by page, and a Cancel button."""
+def _analyze_job(send, cancelled, pdf_path: Path, name: str, outputs: list[str], out_dir: Path):
+    """Runs in the scan process (appshell.JobProcess): only small messages go back to the window."""
+    try:
+        send("log", f"Extracting the circuit from {pdf_path.name} ...")
+        res = analyze_pdf(
+            pdf_path, name, out_dir, outputs,
+            progress=lambda current, total: send("progress", f"Analyzing page {current}/{total}..."),
+            cancel_check=cancelled,
+            activity=lambda page, state, text: send("activity", (page, state, text)),
+        )
+        for line in res.log:  # the engine log file's lines, all of them
+            send("log", line)
+        c = res.circuit
+        return "done", {"parts": len(c.parts), "nets": len(c.nets), "pages": len(c.pages),
+                        "files": [f.name for f in res.files]}
+    except ExtractionCancelled:
+        return "cancelled", None
+    except Exception as e:  # noqa: BLE001 -- top-level job: surface every failure to the UI
+        return "error", f"{e}\n\n{traceback.format_exc()}"
 
-    def __init__(self, parent: tk.Misc, on_cancel) -> None:
+
+class _SpinnerOverlay(tk.Frame):
+    """Full-window run view: spinner, live status text, a scrollable list of everything the engine read
+    and found this run, and a Cancel button. When the run succeeds it stays up: the spinner becomes a
+    big tick, the result is shown and **Open output folder** / **Close** replace Cancel."""
+
+    def __init__(self, parent: tk.Misc, on_cancel, on_open_folder, on_close) -> None:
         super().__init__(parent, bg=BG)
+        # top-down: spinner and status at the top, the buttons at the bottom, the log takes the height
+        # between them (it grows with the window)
         center = tk.Frame(self, bg=BG)
-        center.place(relx=0.5, rely=0.5, anchor="center")
+        center.pack(fill="y", expand=True, pady=(28, 22))
+        self.finished = False
 
         self.spinner = appshell.CometSpinner(center, 64, BG)
         self.spinner.pack(pady=(0, 14))
+        self._tick = ImageTk.PhotoImage(appshell.check_image(64, BG))
 
+        # the current step, and under it the page count, which stays while the later steps run
         self.status_var = tk.StringVar(value="Analyzing...")
-        tk.Label(
+        self._status = tk.Label(
             center, textvariable=self.status_var, fg=FG, bg=BG, font=("Segoe UI", 11), wraplength=420,
-            justify="center",
-        ).pack()
+            justify="center", height=2,
+        )
+        self._status.pack()
+        self.workers_var = tk.StringVar(value="")
+        self._workers = tk.Label(center, textvariable=self.workers_var, fg=appshell.TOKENS["disabled_fg"], bg=BG,
+                                 font=("Segoe UI", 8))
+        self._workers.pack()
+        self._detail = tk.Label(center, text="", fg=MUTED, bg=BG, font=FONT, wraplength=460, justify="center")
 
-        self.activity = appshell.ActivityLog(center, BG, rows=8, width=62)
-        self.activity.pack(pady=(14, 0))
+        buttons = tk.Frame(center, bg=BG)
+        buttons.pack(side="bottom", pady=(16, 0))
 
-        _RoundButton(center, "Cancel", on_cancel, width=10).pack(pady=(16, 0))
+        self.activity = appshell.ActivityLog(center, BG, rows=12)
+        self.activity.pack(pady=(14, 0), fill="y", expand=True)
+        self.cancel_button = _RoundButton(buttons, "Cancel", on_cancel, width=10)
+        self._close_button = _RoundButton(buttons, "Close", on_close, width=10)
+        self._open_button = _RoundButton(buttons, "Open output folder", on_open_folder, kind="primary")
+        self.bind("<Return>", lambda _e: self.finished and on_open_folder())
+        self.bind("<Escape>", lambda _e: self.finished and on_close())
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.winfo_ismapped()) and not self.finished
 
     def show(self) -> None:
         # below the title bar, so the window can still be moved, minimised and closed while busy
+        self.finished = False
+        self._status.configure(font=("Segoe UI", 11), height=2)
+        self.workers_var.set("")
+        self._detail.pack_forget()
+        self._open_button.pack_forget()
+        self._close_button.pack_forget()
+        self.cancel_button.pack()
         self.activity.clear()
+        self.cancel_button.config(state="normal")
         self.place(x=0, y=appshell.TITLE_H, relwidth=1, relheight=1, height=-appshell.TITLE_H)
         self.lift()
         self.spinner.start()
 
-    def hide(self) -> None:
+    def finish(self, summary: str) -> None:
+        """Success: keep the run's activity on screen and offer the output folder."""
+        self.finished = True
         self.spinner.stop()
+        self.spinner.configure(image=self._tick)
+        self.activity.finish()
+        self.status_var.set("Scan done")
+        self._status.configure(font=("Segoe UI", 13, "bold"), height=1)
+        self._detail.configure(text=summary)
+        self.workers_var.set("")
+        self._detail.pack(after=self._workers, pady=(4, 0))
+        self.cancel_button.pack_forget()
+        self._close_button.pack(side="left")
+        self._open_button.pack(side="left", padx=(10, 0))
+        self.focus_set()
+
+    def hide(self) -> None:
+        self.finished = False
+        self.spinner.stop()
+        self.activity.clear()
         self.place_forget()
 
     def set_status(self, text: str) -> None:
         self.status_var.set(text)
+
+    def set_workers(self, text: str) -> None:
+        self.workers_var.set(text)
+
+
+# "2 pages at a time (2 reader processes on 4 CPU cores)" / "one page at a time (1 reader process, 4 CPU cores)"
+_WORKERS_RE = re.compile(r",?\s*(\d+|one) pages? at a time\b.*?(\d+) CPU cores?\)?", re.I)
+
+
+def _split_workers(step: str) -> tuple[str, Optional[str]]:
+    """(the step without its parallel-reader detail, "(running M parallel workers on N CPU cores)")."""
+    m = _WORKERS_RE.search(step)
+    if m is None:
+        return step, None
+    n = 1 if m.group(1).lower() == "one" else int(m.group(1))
+    what = f"{n} parallel workers" if n > 1 else "1 worker"
+    return step[:m.start()].rstrip(" ,("), f"(running {what} on {m.group(2)} CPU cores)"
 
 
 class App(_BaseTk):
@@ -310,12 +414,18 @@ class App(_BaseTk):
 
         self.pdf_path: Optional[Path] = None
         self._out_dir: Optional[Path] = None
-        self._cancel_event: Optional[threading.Event] = None
+        self._job: Optional[appshell.JobProcess] = None
+        self._cancel_dialog: appshell.AppDialog | None = None
         self._queue: "queue.Queue[tuple[str, object]]" = queue.Queue()
-        appshell.install(self, APP_INFO, sys.modules[__name__], can_restart=lambda: not self._overlay.winfo_ismapped(),
+        self._log_pending: list[str] = []
+        self._reading = False  # pages are being read: the status shows the page count
+        appshell.install(self, APP_INFO, sys.modules[__name__], can_restart=lambda: not self._overlay.busy,
                          busy_text="Wait until the current analysis has finished, then restart.")
         self._build_ui()
-        self._overlay = _SpinnerOverlay(self, on_cancel=self._on_cancel)
+        self._overlay = _SpinnerOverlay(
+            self, on_cancel=self._on_cancel, on_open_folder=self._on_open_folder, on_close=self._overlay_close,
+        )
+        self.protocol("WM_DELETE_WINDOW", self.destroy)  # Alt+F4 / taskbar close also stops a running scan
         self.after(100, self._drain_queue)
 
     def _apply_theme(self) -> None:
@@ -332,7 +442,17 @@ class App(_BaseTk):
             "Vertical.TScrollbar",
             [("Vertical.Scrollbar.trough", {"sticky": "ns", "children": [("pill.thumb", {"expand": "1", "sticky": "ns"})]})],
         )
-        for name, trough in (("Vertical.TScrollbar", BG), ("Log.Vertical.TScrollbar", SURFACE)):
+        self._hpill_images = (_pill_image(PILL, horizontal=True), _pill_image(PILL_HOVER, horizontal=True))
+        style.element_create(
+            "hpill.thumb", "image", self._hpill_images[0],
+            ("pressed", self._hpill_images[1]), ("active", self._hpill_images[1]), border=5, sticky="ew",
+        )
+        style.layout(
+            "Horizontal.TScrollbar",
+            [("Horizontal.Scrollbar.trough", {"sticky": "ew", "children": [("hpill.thumb", {"expand": "1", "sticky": "ew"})]})],
+        )
+        for name, trough in (("Vertical.TScrollbar", BG), ("Log.Vertical.TScrollbar", SURFACE),
+                             ("Log.Horizontal.TScrollbar", SURFACE)):
             style.configure(name, troughcolor=trough, bordercolor=trough, lightcolor=trough, darkcolor=trough)
         if sys.platform == "win32":
             import ctypes
@@ -370,7 +490,13 @@ class App(_BaseTk):
         with contextlib.suppress(tk.TclError):  # <TouchpadScroll> (two-finger trackpad) exists from Tk 9
             self.bind_all("<TouchpadScroll>", self._on_touchpad)
 
-        self.drop_zone = _RoundedBox(body, SURFACE, pad=10)
+        # Everything above the log keeps the width it has in the smallest (= initial) window; only the
+        # log widens with the window (`_fit_body`).
+        top = tk.Frame(body, bg=BG)
+        top.pack(fill="x")
+        self._top, self._top_pad = top, 0
+
+        self.drop_zone = _RoundedBox(top, SURFACE, pad=10)
         self.drop_zone.pack(fill="x", padx=15, pady=(15, 10))
         drop = self.drop_zone.inner
         hint = tk.Label(
@@ -393,7 +519,7 @@ class App(_BaseTk):
                 widget.drop_target_register(DND_FILES)
                 widget.dnd_bind("<<Drop>>", self._on_drop)
 
-        form = tk.Frame(body, bg=BG)
+        form = tk.Frame(top, bg=BG)
         form.pack(fill="x", **pad)
         form.columnconfigure(1, weight=1)
 
@@ -416,12 +542,12 @@ class App(_BaseTk):
             _Check(checks, OUTPUT_LABELS[k], self.output_vars[k]).pack(anchor="w", pady=1)
 
         self.run_button = _RoundButton(
-            body, RUN_TEXT, self._on_run, kind="primary",
+            top, RUN_TEXT, self._on_run, kind="primary",
             font=("Segoe UI", 11, "bold"), height=2,
         )
         self.run_button.pack(fill="x", **pad)
 
-        result_row = tk.Frame(body, bg=BG)
+        result_row = tk.Frame(top, bg=BG)
         result_row.pack(fill="x", **pad)
         self.open_folder_button = _RoundButton(
             result_row, "Open output folder", self._on_open_folder, state="disabled"
@@ -437,14 +563,26 @@ class App(_BaseTk):
         # Content above changed size (preview) -> refit the scroll area.
         self.log_frame.bind("<Configure>", lambda _e: self._fit_body(), add="+")
         self.log_box = tk.Text(
-            self.log_frame.inner, height=12, state="disabled", font=("Consolas", 9), bg=SURFACE, fg=LOG_FG,
+            self.log_frame.inner, height=12, state="disabled", font=("Consolas", 9), bg=SURFACE, fg=LOG_FG, wrap="none",
             insertbackground=FG, selectbackground=ACCENT, selectforeground=BG, relief="flat", bd=0,
             highlightthickness=0, padx=6, pady=4,
         )
         log_scroll = ttk.Scrollbar(
             self.log_frame.inner, orient="vertical", command=self.log_box.yview, style="Log.Vertical.TScrollbar"
         )
-        self.log_box.configure(yscrollcommand=log_scroll.set)
+        log_xscroll = ttk.Scrollbar(
+            self.log_frame.inner, orient="horizontal", command=self.log_box.xview, style="Log.Horizontal.TScrollbar"
+        )
+
+        def xscroll(first: str, last: str) -> None:
+            # shown only while a line is wider than the box
+            if float(first) <= 0.0 and float(last) >= 1.0:
+                log_xscroll.pack_forget()
+            elif not log_xscroll.winfo_manager():
+                log_xscroll.pack(side="bottom", fill="x", before=self.log_box)
+            log_xscroll.set(first, last)
+
+        self.log_box.configure(yscrollcommand=log_scroll.set, xscrollcommand=xscroll)
         log_scroll.pack(side="right", fill="y")
         self.log_box.pack(side="left", fill="both", expand=True)
 
@@ -465,15 +603,21 @@ class App(_BaseTk):
         self.out_path_label.config(text=text)
 
     def _fit_body(self) -> None:
-        """Body fills the window when it fits (log takes the slack), otherwise scrolls."""
+        """Body fills the window when it fits (log takes the slack), otherwise scrolls. The part above
+        the log keeps its minimum-window width and is centred, however wide the window is."""
         width = self._canvas.winfo_width()
+        fixed = self.minsize()[0] - (self.winfo_width() - width)
+        top_pad = max(0, width - fixed)
+        if top_pad != self._top_pad:
+            self._top_pad = top_pad
+            self._top.pack_configure(padx=(top_pad // 2, top_pad - top_pad // 2))
         height = max(self._body.winfo_reqheight(), self._canvas.winfo_height())
         self._canvas.itemconfigure(self._body_item, width=width, height=height)
         self._canvas.configure(scrollregion=(0, 0, width, height))
 
     def _page_scrolls(self, widget) -> bool:
         """Scroll the page unless the pointer is over something that scrolls itself."""
-        if not isinstance(widget, tk.Misc) or isinstance(widget, tk.Listbox):
+        if not isinstance(widget, tk.Misc) or isinstance(widget, tk.Listbox) or self._overlay.winfo_ismapped():
             return False
         if isinstance(widget, tk.Text) and widget.yview() != (0.0, 1.0):
             return False
@@ -509,8 +653,7 @@ class App(_BaseTk):
             return
         self.pdf_path = path
         self.file_label.config(text=path.name)
-        if not self.name_var.get():
-            self.name_var.set(path.stem)
+        self.name_var.set(path.stem)
         self._show_out_path()
         self._load_preview(path)
 
@@ -531,8 +674,17 @@ class App(_BaseTk):
     def _log(self, message: str) -> None:
         self._queue.put(("log", message))
 
-    def _reset_buttons(self) -> None:
+    def _reset_buttons(self, keep_overlay: bool = False) -> None:
+        self._job = None
+        self._reading = False
+        if self._cancel_dialog is not None and self._cancel_dialog.winfo_exists():
+            self._cancel_dialog.destroy()
+        self._cancel_dialog = None
         self.run_button.config(state="normal", text=RUN_TEXT)
+        if not keep_overlay:
+            self._overlay.hide()
+
+    def _overlay_close(self) -> None:
         self._overlay.hide()
 
     def _on_run(self) -> None:
@@ -561,77 +713,100 @@ class App(_BaseTk):
         self.run_button.config(state="disabled", text="Working...")
         self.open_folder_button.config(state="disabled")
         self._set_log("")
-        self._cancel_event = threading.Event()
         self._overlay.set_status("Starting...")
         self._overlay.show()
-        threading.Thread(
-            target=self._worker,
-            args=(self.pdf_path, name, outputs, self._out_dir, self._cancel_event),
-            daemon=True,
-        ).start()
+        self._job = appshell.JobProcess(_analyze_job, (self.pdf_path, name, outputs, self._out_dir), self._queue)
 
     def _on_cancel(self) -> None:
-        if self._cancel_event is not None:
-            self._cancel_event.set()
-        self._overlay.set_status("Cancelling... (finishing current page)")
+        job = self._job
+        if job is None or job.cancelled():
+            return
+        if self._cancel_dialog is not None and self._cancel_dialog.winfo_exists():
+            return
 
-    def _worker(self, pdf_path: Path, name: str, outputs: list[str], out_dir: Path, cancel_event: threading.Event) -> None:
-        try:
-            self._log(f"Extracting the circuit from {pdf_path.name} ...")
+        def cancel() -> None:
+            if self._job is job:
+                job.cancel()
+                self._overlay.cancel_button.config(state="disabled")
+                self._overlay.set_status("Cancelling...")
 
-            def progress(current: int, total: int) -> None:
-                self._queue.put(("progress", f"Reading circuit: {current}/{total} pages done"))
+        self._cancel_dialog = appshell.confirm_cancel(self, APP_INFO, sys.modules[__name__], cancel)
 
-            res = analyze_pdf(
-                pdf_path, name, out_dir, outputs, progress=progress, cancel_check=cancel_event.is_set,
-                activity=lambda page, state, text: self._queue.put(("activity", (page, state, text))),
-            )
-            for line in res.circuit.log:
-                self._log(line)
-            for w in res.circuit.warnings:
-                if w.level == "warn":
-                    self._log("[warn] " + (f"page {w.page}: " if w.page else "") + w.text)
-            self._queue.put(("done", res))
-        except ExtractionCancelled:
-            self._queue.put(("cancelled", None))
-        except Exception as e:  # noqa: BLE001 -- top-level worker: surface every failure to the UI
-            self._queue.put(("error", f"{e}\n\n{traceback.format_exc()}"))
+    def destroy(self) -> None:
+        job = getattr(self, "_job", None)
+        if job is not None:
+            self._job = None
+            job.stop()
+        super().destroy()
 
     def _drain_queue(self) -> None:
+        activity_changed = False
+        delay = 16
+        progress = step = step_workers = None
+        deadline = time.monotonic() + 0.008
         try:
-            while True:
+            # Yield to Tk timers and redraws even when scan workers keep the queue full.
+            for _ in range(64):
                 kind, payload = self._queue.get_nowait()
                 if kind == "log":
                     self._append_log(str(payload))
                 elif kind == "progress":
-                    self._overlay.set_status(str(payload))
-                elif kind == "activity":
+                    progress = str(payload)
+                if kind not in ("log", "progress", "activity"):
+                    self._flush_log()  # the log is complete before a dialog opens
+                if kind == "activity":
                     self._overlay.activity.event(*payload)
+                    activity_changed = True
+                    page, state, text = payload
+                    if page is None and state != "done":  # the current document-wide step
+                        text, workers = _split_workers(text)
+                        step_workers = workers or ""
+                        step = f"{text[:1].upper()}{text[1:]}..."
                 elif kind == "preview":
                     # Keep a reference or Tk shows a blank image.
                     self._preview_img = ImageTk.PhotoImage(payload)
                     self.preview_label.config(image=self._preview_img)
                 elif kind == "done":
-                    c = payload.circuit
-                    self._append_log("\nWrote: " + ", ".join(f.name for f in payload.files))
-                    self._reset_buttons()
+                    progress = step = None
+                    self._append_log("\nWrote: " + ", ".join(payload["files"]))
+                    self._reset_buttons(keep_overlay=True)
                     self.open_folder_button.config(state="normal")
-                    appshell.finished(
-                        self, APP_INFO, sys.modules[__name__], "Done",
-                        f"{len(c.parts)} parts and {len(c.nets)} nets found on {len(c.pages)} page(s).\n\n"
-                        + "\n".join(f.name for f in payload.files),
-                        self._on_open_folder,
+                    self._flush_log()
+                    self._overlay.finish(
+                        f"{payload['parts']} parts and {payload['nets']} nets found on {payload['pages']} page(s).\n"
+                        + "Wrote " + ", ".join(payload["files"])
                     )
                 elif kind == "cancelled":
+                    progress = step = None
                     self._append_log("\nCancelled by user.")
                     self._reset_buttons()
                 elif kind == "error":
+                    progress = step = None
                     self._append_log(f"\nERROR: {payload}")
                     self._reset_buttons()
+                    self._flush_log()
                     _notify("Failed", str(payload).splitlines()[0])
+                if time.monotonic() >= deadline:
+                    break
         except queue.Empty:
-            pass
-        self.after(100, self._drain_queue)
+            if not self._overlay.busy:
+                delay = 100
+        if not (self._job and self._job.cancelled()):
+            # "Analyzing page x/Y..." while pages are read; the later document steps after that
+            if progress is not None:
+                m = re.search(r"(\d+)/(\d+)", progress)
+                self._reading = bool(m) and int(m.group(1)) < int(m.group(2))
+                self._overlay.set_status(progress)
+            if step_workers:
+                self._overlay.set_workers(step_workers)
+            if step is not None and not self._reading:
+                self._overlay.set_status(step)
+                if not step_workers:
+                    self._overlay.set_workers("")
+        self._flush_log()
+        if activity_changed:
+            self._overlay.activity.refresh()
+        self.after(delay, self._drain_queue)
 
     def _on_open_folder(self) -> None:
         if self._out_dir is None:
@@ -642,14 +817,26 @@ class App(_BaseTk):
             subprocess.run(["xdg-open" if sys.platform.startswith("linux") else "open", str(self._out_dir)])
 
     def _set_log(self, text: str) -> None:
+        self._log_pending = []
         self.log_box.config(state="normal")
         self.log_box.delete("1.0", tk.END)
         self.log_box.insert(tk.END, text)
         self.log_box.config(state="disabled")
 
     def _append_log(self, line: str) -> None:
+        """Queue a line for the log box; `_flush_log` writes all queued lines in one update."""
+        self._log_pending.append(_log_display(line))
+
+    def _flush_log(self) -> None:
+        if not self._log_pending:
+            return
+        text, self._log_pending = "\n".join(self._log_pending) + "\n", []
         self.log_box.config(state="normal")
-        self.log_box.insert(tk.END, line + "\n")
+        self.log_box.insert(tk.END, text)
+        # keep the box short: Tk re-lays out the text on every update
+        lines = int(self.log_box.index("end-1c").split(".")[0])
+        if lines > LOG_MAX_LINES:
+            self.log_box.delete("1.0", f"{lines - LOG_MAX_LINES + 1}.0")
         self.log_box.see(tk.END)
         self.log_box.config(state="disabled")
 

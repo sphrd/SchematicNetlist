@@ -16,14 +16,18 @@ analysis report. One Windows app, nothing to install; also a Python package with
    the file is not code-signed).
 2. Drop your schematic PDF on the window (or **Browse...**).
 3. Check the **Project name** and the outputs you want and click **Analyze schematic**. While it
-   reads, a live list under the page count shows what each page is doing and what was found on it
-   (parts, nets, net labels, OCR'd pictures), then the document-wide steps. The *Done* notice's
-   **Open output folder** button (Enter) opens the results in Explorer; **Close** just closes it.
+   reads, a live list under the page count shows what each page is doing and what was understood on
+   it (parts by kind, the ICs / connectors / relays by name, the nets and their names, OCR'd
+   pictures), then the document-wide steps; scroll it to see the
+   whole run from the start. When it finishes the same screen shows a big tick and the result:
+   **Open output folder** (Enter) opens the results in Explorer; **Close** (Escape) returns to the form.
 
 Results go to a folder **named after the project, next to the PDF**. The project name is filled
 in from the PDF name, so by default `Board.pdf` → `Board\`; name it `MyBoard` → `MyBoard\`. The full
 path of that folder is shown under the name field. If the folder already exists, the app asks whether
-to **Overwrite** it (files with the same names are replaced, others are kept) or **Change name**:
+to **Overwrite** it (files with the same names are replaced, others are kept) or **Change name**.
+**Cancel** asks for confirmation. If the run stops before saving, existing files stay untouched.
+Once saving starts, the run may finish; replaced files are not restored.
 
 | File | Content |
 |---|---|
@@ -73,7 +77,10 @@ The engine works on the **vector drawing** of the PDF, the way every ECAD tool e
 * a box with several pins and a title at its top-left corner, a name written inside it, or
   numbered pins, is a **block** (sheet symbol / unannotated device) even without a designator
   (named by its title, else `BOX<page>.<n>`); placeholder designators of an unannotated draft
-  (`R?`, `U?`) make parts too, named `R?<page>.<n>`;
+  (`R?`, `U?`) make parts too, named `R?<page>.<n>`; a symbol **drawn as a switch** (two pins
+  facing each other, a contact blade or round contacts between them) is a part even with no
+  designator beside it, named `SW?<page>.<n>` -- also when it is drawn touching other switches
+  (a tight column); drawn symbols that still become no part are listed per page in the log;
 * **scanned / image-only pages** are read with OpenCV + RapidOCR (PP-OCRv6 models, built in) into the same model
   (less reliable — the log lists those pages); on vector pages, embedded pictures big enough to
   hold text (a pasted table or drawing) are OCR'd region by region — logos repeated on several
@@ -84,7 +91,7 @@ On top of that, `circuit.py` adds the circuit meaning:
 
 | | Rule |
 |---|---|
-| Part kind | refdes prefix (`R`, `C`, `L`, `D`, `Q`, `M`, `U`, `K`, `J`, `SW`, `F`, `TP`, `Y`, …), confirmed or overridden by the drawn shape (slanted blade = switch/relay contact, arcs only = coil, zigzag = resistor, triangle = diode / solid-state relay input). A boxed unit of a relay whose other units are contacts is its coil. Boxes without a known prefix are blocks |
+| Part kind | refdes prefix (`R`, `C`, `L`, `D`, `Q`, `M`, `U`, `K`, `J`, `SW`, `F`, `TP`, `Y`, …), confirmed or overridden by the drawn shape (slanted blade = switch/relay contact, arcs only = coil, zigzag = resistor, triangle on the line between two pins = diode / solid-state relay input; a transistor's small arrow head is not). A boxed unit of a relay whose other units are contacts is its coil. Boxes without a known prefix are blocks |
 | Value / part | nearest free text that looks like a value (`10k`, `4k7`, `100nF`) for passives; nearest part-number-like text for everything else |
 | Net name | the net label; with several aliases the most used one (rail names win); unlabeled nets are `N<page>_<n>` |
 | Power / ground | by name (`GND`, `VCC`, `VDD`, `+5V`, `3V3`, …) or, unnamed, by being ≥ 5× bigger than the document's 99th-percentile net (≥ 50 pins) |
@@ -133,8 +140,8 @@ schematic-netlist analyze MySchematic.pdf [-o outdir] [--name MyBoard] [--pages 
 schematic-netlist-gui
 ```
 
-Pages are read in parallel processes (one per physical core, max 8, fewer when free memory is
-short; the log states the count and why), first page to last. Every run reads the PDF afresh; nothing is cached (the cache folder of earlier versions,
+Pages are read in parallel processes (one per physical core, max 8; at least two, more only when
+free memory allows; the log states the count and why), first page to last. Every run reads the PDF afresh; nothing is cached (the cache folder of earlier versions,
 `%LOCALAPPDATA%\SchematicNetlist\cache`, is deleted on the first run, and so is the Tesseract copy
 they unpacked there, `tesseract-*`).
 
@@ -142,6 +149,15 @@ Build the exe (bundles the OCR engine and its models): `.\build.ps1` (first time
 Headless use of the exe: `SchematicNetlist.exe --cli analyze board.pdf`; `--cli update [--restart]`
 updates the exe in place from the latest release. `SchematicNetlist.exe --splash` shows the
 start-up splash until it is clicked or Esc is pressed.
+
+During a scan, the desktop app lists every phase with its finished pages under it in page order and
+the pages still being read (one per parallel reader) at the bottom, so every page in progress stays
+in sight; a page moves to its place when it finishes. A finished page shows how it was
+read, its parts by kind (e.g. 5 resistors, 2 ICs), the designators of each active kind (ICs,
+relays, switches ...) one kind per line, its nets (how many join two or more pins) and the net
+names drawn on the schematic; in the window each line is cut with "..." at the list's width, the
+log keeps it whole. The list grows with the window's height. The same per-page lines are written to the log. The scan runs in
+its own process, so the window and its spinners never wait for it; closing the window stops the scan.
 
 ### Tests
 

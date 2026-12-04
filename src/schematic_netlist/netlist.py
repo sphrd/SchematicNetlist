@@ -213,6 +213,72 @@ class Terminal:
     mark: Optional[tuple] = None  # drawn shape of the connector flag it ends on (comp is None)
 
 
+def _shape_marks(elems: list[tuple[str, tuple]], terms: list, is_box: bool) -> dict[str, int]:
+    """What a two-pin symbol's drawing shows, from the geometry of its elements between its pins:
+    "=" two parallel plates across the pin axis (capacitor; a filled slim box counts as a plate),
+    "~" a chain of many short strokes along the axis (an inductor whose arcs arrived as polyline
+    pieces), "r" a lone box stretched along the axis with the pins on its ends (IEC resistor),
+    "o" small round contacts (switch / push button). Sizes are relative to the symbol's own span,
+    so the drawing scale does not matter."""
+    if len(terms) != 2:
+        return {}
+    (ax, ay), (bx, by) = (terms[0].x, terms[0].y), (terms[1].x, terms[1].y)
+    horiz = abs(ax - bx) >= abs(ay - by)
+    lo, hi = (min(ax, bx), max(ax, bx)) if horiz else (min(ay, by), max(ay, by))
+    mid = (ay + by) / 2 if horiz else (ax + bx) / 2
+    span = hi - lo
+    if span <= 0:
+        return {}
+    marks: dict[str, int] = {}
+
+    def along(b):  # (start, end) along the pin axis, (start, end) across it
+        return ((b[0], b[2]), (b[1], b[3])) if horiz else ((b[1], b[3]), (b[0], b[2]))
+
+    plates = []
+    for kind, b in elems:
+        if kind not in ("O", "L", "P", "B"):
+            continue
+        (a0, a1), (c0, c1) = along(b)
+        length, thick = c1 - c0, a1 - a0
+        if length > 0 and thick <= 0.34 * length and lo - 0.05 * span <= (a0 + a1) / 2 <= hi + 0.05 * span \
+                and abs((c0 + c1) / 2 - mid) <= 0.35 * length:
+            plates.append(((a0 + a1) / 2, length))
+    if any(abs(p - q) > 0.02 * span and abs(p - q) <= 1.2 * max(lp, lq) and min(lp, lq) >= 0.55 * max(lp, lq)
+           for i, (p, lp) in enumerate(plates) for q, lq in plates[i + 1:]):
+        marks["="] = 1
+    strokes = [b for kind, b in elems if kind in ("D", "O", "L")]
+    if len(strokes) >= 16:
+        small = [b for b in strokes if max(b[2] - b[0], b[3] - b[1]) <= 0.2 * span]
+        acr = [along(b)[1] for b in strokes]
+        if len(small) >= 0.9 * len(strokes) and max(c1 for _, c1 in acr) - min(c0 for c0, _ in acr) <= 0.6 * span:
+            marks["~"] = 1
+    boxes = [b for kind, b in elems if kind == "B"]
+    if is_box and len(boxes) == 1 and len(elems) == 1:
+        (a0, a1), (c0, c1) = along(boxes[0])
+        if a1 - a0 >= 1.6 * (c1 - c0) and abs((c0 + c1) / 2 - mid) <= 0.25 * (c1 - c0):
+            marks["r"] = 1
+    rings = [b for kind, b in elems if kind == "C" and 0.7 <= (b[2] - b[0]) / max(1e-6, b[3] - b[1]) <= 1.4
+             and max(b[2] - b[0], b[3] - b[1]) <= 0.3 * span]
+    if len(rings) >= 2:
+        marks["o"] = len(rings)
+    # a contact blade: a long slanted stroke covering a good part of the way between the pins
+    blades = [b for kind, b in elems if kind == "D"
+              and (along(b)[0][1] - along(b)[0][0]) >= 0.3 * span and (along(b)[1][1] - along(b)[1][0]) >= 0.08 * span]
+    if 1 <= len(blades) <= 2 and sum(1 for kind, _ in elems if kind == "D") <= 3:
+        marks["/"] = len(blades)
+    # a diode's triangle: centred ON the line between the pins and big compared with the gap between
+    # them (a transistor's arrow head is small and sits off that line, on its emitter / body leg)
+    for kind, b in elems:
+        if kind != "T":
+            continue
+        (a0, a1), (c0, c1) = along(b)
+        if (c1 - c0) >= 0.25 * span and lo - 0.05 * span <= (a0 + a1) / 2 <= hi + 0.05 * span \
+                and abs((c0 + c1) / 2 - mid) <= 0.2 * (c1 - c0):
+            marks["d"] = 1
+            break
+    return marks
+
+
 @dataclass
 class Component:
     page: int
@@ -230,29 +296,40 @@ class Component:
 
     @property
     def is_switch(self) -> bool:
-        """Drawn like a switch/relay contact: a slanted blade between pin ends, not a box."""
-        return not self.is_box and self.shape.get("D", 0) >= 1 and len(self.terminals) >= 2
+        """Drawn like a switch/relay contact: a slanted blade between pin ends, or small round
+        contacts with a lever (push button / toggle), not a box."""
+        if self.is_box or len(self.terminals) < 2 or any(self.shape.get(k) for k in ("~", "=", "r", "T")):
+            return False
+        if self.is_zigzag:  # a run of slanted strokes is a resistor; a switch has one blade
+            return False
+        return self.shape.get("D", 0) >= 1 or (self.shape.get("o", 0) >= 2 and self.shape.get("O", 0) >= 1)
+
+    @property
+    def is_capacitor(self) -> bool:
+        """Drawn like a capacitor: two parallel plates across the line between its two pins."""
+        return not self.is_box and len(self.terminals) == 2 and bool(self.shape.get("=")) and not self.shape.get("T") \
+            and not self.shape.get("D")
 
     @property
     def is_coil(self) -> bool:
-        """Drawn like an inductor/coil: arcs only, two pins."""
-        return (
-            not self.is_box
-            and len(self.terminals) == 2
-            and self.shape.get("C", 0) >= 1
-            and self.shape.get("D", 0) == 0
-            and self.shape.get("T", 0) == 0
-        )
+        """Drawn like an inductor/coil: arcs only (or a chain of short polyline pieces), two pins."""
+        if self.is_box or len(self.terminals) != 2 or self.shape.get("T") or self.shape.get("="):
+            return False
+        return bool(self.shape.get("~")) or (self.shape.get("C", 0) >= 1 and self.shape.get("D", 0) == 0 and not self.shape.get("o"))
 
     @property
     def is_diode(self) -> bool:
-        """Drawn like a diode / LED: a closed triangle between two pins, no box."""
-        return not self.is_box and len(self.terminals) == 2 and self.shape.get("T", 0) >= 1
+        """Drawn like a diode / LED: a closed triangle on the line between two pins, big against the
+        gap between them, no box. A small arrow head off that line is a transistor's, not a diode."""
+        return not self.is_box and len(self.terminals) == 2 and bool(self.shape.get("d"))
 
     @property
     def is_zigzag(self) -> bool:
-        """Drawn like an ANSI resistor: a run of slanted strokes between two pins."""
-        return not self.is_box and len(self.terminals) == 2 and self.shape.get("D", 0) >= 4 and not self.shape.get("C")
+        """Drawn like a resistor: a run of slanted strokes between two pins (ANSI), or a lone box
+        stretched between its two pins (IEC)."""
+        if len(self.terminals) != 2 or self.shape.get("~"):
+            return False
+        return bool(self.shape.get("r")) or (not self.is_box and self.shape.get("D", 0) >= 4 and not self.shape.get("C"))
 
 
 @dataclass
@@ -275,6 +352,9 @@ class PageNetlist:
     # connections the PDF states outside the drawing (page links): nets sharing a key are one net,
     # without the key becoming a net name
     joins: list[tuple[str, int]] = field(default_factory=list)
+    # drawn symbols with 2+ pins that became no part (no designator, no recognised shape, not a
+    # connector flag): (pin count, boxed, element kinds) -- what the drawing shows that was not understood
+    unnamed: list[tuple[int, bool, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -298,6 +378,7 @@ class Primitives:
     strokes: list[tuple[float, float, float, float]] = field(default_factory=list)  # orthogonal lines of symbol graphics
     bars: list[tuple[float, float, float, float]] = field(default_factory=list)  # thick strokes drawn as slim rectangles
     rings: list[tuple[float, float, float, float]] = field(default_factory=list)  # closed round outlines (bbox)
+    wire_style: dict = field(default_factory=dict)  # orth segment -> (line width, colour), vector pages
     # embedded images read by OCR: (x0, top, x1, bottom, words added, kind)
     ocr_regions: list[tuple[float, float, float, float, int, str]] = field(default_factory=list)
     drawn_dots: int = 0  # raster: the first drawn_dots of ``dots`` are filled dots seen in the ink (the rest: snapped wire joints)
@@ -332,6 +413,152 @@ def _say(text: str, state: str = "work", page: Optional[int] = -1) -> None:
 
 def _plural(n: int, word: str) -> str:
     return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+# --------------------------------------------------------------------------- part kinds
+REF_PARTS = re.compile(r"^([A-Z]+)(\d+)(?:[_-](\d+))?([A-Z]{1,4})?$")
+# refdes prefix -> kind. Longer prefixes first so "RN" wins over "R".
+_PREFIX_KINDS: list[tuple[str, set[str]]] = [
+    ("resistor network", {"RN", "RA", "RP"}),
+    ("thermistor/varistor", {"RT", "RV", "TH", "NTC", "PTC", "VR", "VDR"}),
+    ("ferrite bead", {"FB", "FL", "BLM", "EMI"}),
+    ("diode", {"D", "LED", "Z", "ZD", "CR", "VD", "DZ"}),
+    ("transistor (BJT)", {"Q"}),
+    ("MOSFET", {"M"}),
+    ("IC", {"U", "IC", "A", "N", "AR", "OP"}),
+    ("relay", {"K", "RLY", "RL", "RY"}),
+    ("connector", {"J", "P", "CN", "CON", "X", "XS", "XP", "PL", "SK", "H", "HDR"}),
+    ("jumper", {"JP", "JMP", "W", "LK"}),
+    ("switch", {"SW", "S"}),
+    ("fuse", {"F", "FU"}),
+    ("test point", {"TP"}),
+    ("fiducial", {"FID", "FD"}),
+    ("mechanical", {"MH", "MTG", "MP"}),
+    ("crystal", {"Y", "XTAL", "XT"}),
+    ("transformer", {"T", "TR"}),
+    ("battery", {"BT", "B"}),
+    ("source", {"V", "I"}),
+    ("resistor", {"R"}),
+    ("capacitor", {"C"}),
+    ("inductor", {"L"}),
+]
+_KIND_OF_PREFIX = {p: k for k, ps in _PREFIX_KINDS for p in ps}
+# an unknown multi-letter prefix (CP, CTC, RTC ...) falls back to its first letter
+_KIND_OF_LETTER = {"R": "resistor", "C": "capacitor", "L": "inductor", "D": "diode", "Q": "transistor (BJT)",
+                   "U": "IC", "K": "relay", "J": "connector", "F": "fuse", "Y": "crystal"}
+_KIND_PLURALS = {
+    "switch": "switches", "battery": "batteries", "transistor (BJT)": "transistors (BJT)",
+    "thermistor/varistor": "thermistors/varistors", "unknown": "unidentified symbols",
+}
+
+
+def refdes_parts(refdes: str) -> tuple[str, int, Optional[str], Optional[str]]:
+    m = REF_PARTS.match(refdes)
+    if not m:
+        return re.sub(r"[^A-Z].*$", "", refdes) or refdes, -1, None, None
+    return m.group(1), int(m.group(2)), m.group(3), m.group(4)
+
+
+def shape_kind(c: Component) -> Optional[str]:
+    """The kind the drawing itself shows, whatever the designator says; None when the symbol's
+    shape alone does not tell."""
+    if c.is_capacitor:
+        return "capacitor"
+    if c.is_zigzag:
+        return "resistor"
+    if c.is_coil:
+        return "inductor"
+    if c.is_diode:
+        return "diode"
+    if c.is_switch and (c.shape.get("/") or c.shape.get("o", 0) >= 2):
+        return "switch"  # a long blade or round contacts: short slanted pieces alone are no switch
+    return None
+
+
+# designator kinds that a drawn shape is consistent with (the designator then names it more exactly:
+# a ferrite bead is drawn like an inductor, a battery like a capacitor, a relay coil like a coil)
+_SHAPE_FITS = {
+    "capacitor": {"capacitor", "battery", "crystal"},
+    "resistor": {"resistor", "resistor network", "thermistor/varistor", "fuse", "ferrite bead", "jumper", "inductor"},
+    "inductor": {"inductor", "ferrite bead", "transformer", "fuse"},
+    "diode": {"diode", "transistor (BJT)", "MOSFET"},  # a transistor's symbol holds an arrow head too
+    "switch": {"switch", "jumper", "fuse", "test point"},
+}
+# kinds that are always two-pin parts (a potentiometer adds a wiper: three)
+_TWO_PIN_KINDS = {"resistor", "capacitor", "inductor", "fuse", "ferrite bead", "thermistor/varistor"}
+
+
+def _name_kind(refdes: str) -> tuple[str, str]:
+    prefix = refdes_parts(refdes)[0] if refdes else ""
+    kind = _KIND_OF_PREFIX.get(prefix)
+    if not REF_PARTS.match(refdes) and re.search(r"(?:^|_)TP(?:\d|_|$)", refdes):
+        kind = "test point"  # free-form names such as TP_REF_1 (the prefix letter means nothing)
+    if kind is None and len(prefix) > 2:
+        # an unknown long prefix starting with a known multi-letter one (THERM -> TH)
+        known = [p for p in _KIND_OF_PREFIX if len(p) > 1 and prefix.startswith(p)]
+        if known:
+            kind = _KIND_OF_PREFIX[max(known, key=len)]
+    if kind is None:
+        kind = _KIND_OF_LETTER.get(prefix[:1], "unknown") if refdes else "unknown"
+    return kind, prefix
+
+
+def classify(c: Component) -> tuple[str, str]:
+    """(kind, prefix) of a symbol. The DRAWN SHAPE decides first (plates = capacitor, zigzag or
+    IEC box = resistor, arcs = inductor, triangle = diode, blade / round contacts = switch); the
+    designator prefix confirms it or names it more exactly (ferrite bead, battery, relay coil).
+    When the two disagree the shape wins: a capacitor drawn with an R designator is a capacitor
+    and the designator is most likely a typo (`kind_conflict` says so). Without a telling shape
+    the designator decides."""
+    kind, prefix = _name_kind(c.refdes[0] if c.refdes else "")
+    sk = shape_kind(c)
+    n = len(c.terminals)
+    if kind == "relay":
+        if sk == "resistor" and c.shape.get("r") and prefix == "K":
+            return "relay coil", prefix  # a K relay's coil is often drawn as a plain rectangle
+        if sk in ("resistor", "capacitor"):
+            return sk, prefix  # RL / RY also name load resistors; the drawing decides
+        if sk in ("diode", "inductor"):
+            return "relay coil", prefix  # a coil, or the LED of a solid-state relay (its control side)
+        if sk == "switch" or (c.is_switch and 1 <= c.shape.get("D", 0) <= 2):
+            return "relay contact", prefix
+        if not c.is_box and n == 2:
+            return "relay coil", prefix
+        return "relay", prefix
+    if sk is not None and kind not in _SHAPE_FITS[sk]:
+        return sk, prefix
+    if sk is None and kind in ("unknown", "connector") and c.is_switch and 1 <= c.shape.get("D", 0) <= 2:
+        return "switch", prefix  # a short blade: a switch when the designator says nothing else
+    if kind in _TWO_PIN_KINDS and (n >= 4 or (c.is_box and n >= 3)):
+        # the drawing has more pins than such a part ever has (a card or sheet block whose name
+        # starts with the letter): the designator letter is no kind here
+        kind = "unknown"
+    if kind == "unknown" and c.is_box and n >= 3:
+        return "block", prefix  # hierarchical block / sheet symbol
+    if kind in ("connector", "IC") and not c.is_box and n == 2 and prefix in ("P", "X"):
+        return "unknown", prefix  # a 2-pin P/X drawn as a plain symbol is rarely a connector
+    return kind, prefix
+
+
+def kind_conflict(c: Component) -> Optional[str]:
+    """A note when the drawn shape overrode what the designator says (likely a designator typo), or
+    when a part has fewer pins than its kind always has (a pin not wired or not read)."""
+    if not c.refdes:
+        return None
+    named = _name_kind(c.refdes[0])[0]
+    if named in ("transistor (BJT)", "MOSFET") and len(c.terminals) < 3:
+        return (f"{c.refdes[0]} is a {named} but only {len(c.terminals)} of its pins were found on the drawing "
+                f"(a transistor has 3 or more): its connections are incomplete")
+    sk = shape_kind(c)
+    if sk is None or named in ("unknown", "relay") or named in _SHAPE_FITS[sk]:
+        return None
+    return f"drawn as a {sk} but its designator {c.refdes[0]} names a {named}: taken as a {sk} (designator typo?)"
+
+
+def _kinds_text(n: int, kind: str) -> str:
+    if n == 1:
+        return f"1 {'unidentified symbol' if kind == 'unknown' else kind}"
+    return f"{n} {_KIND_PLURALS.get(kind, kind + 's')}"
 
 
 # --------------------------------------------------------------------------- page extraction
@@ -490,6 +717,8 @@ def _gather(page, dot_max: float = DOT_MAX, dot_fill_max: float = DOT_FILL_MAX, 
     strokes: list[tuple[float, float, float, float]] = []
     bars: list[tuple[float, float, float, float]] = []
     rings: list[tuple[float, float, float, float]] = []
+    style: dict[tuple, tuple] = {}  # wire segment -> (line width, colour): which wires belong together
+    scale = thin_max / THIN_MAX
 
     def is_orth(a, b) -> bool:
         # a wire placed off-grid at one end comes out a hair slanted (well under 2 degrees); a
@@ -497,7 +726,7 @@ def _gather(page, dot_max: float = DOT_MAX, dot_fill_max: float = DOT_FILL_MAX, 
         dx, dy = abs(a[0] - b[0]), abs(a[1] - b[1])
         return min(dx, dy) <= max(eps, 0.03 * max(dx, dy))
 
-    def add_seg(a, b, body_only: bool = False) -> None:
+    def add_seg(a, b, body_only: bool = False, how: Optional[tuple] = None) -> None:
         (x0, y0), (x1, y1) = a, b
         dx, dy = abs(x0 - x1), abs(y0 - y1)
         if dx < eps and dy < eps:
@@ -510,13 +739,18 @@ def _gather(page, dot_max: float = DOT_MAX, dot_fill_max: float = DOT_FILL_MAX, 
                 y = (y0 + y1) / 2
                 s = (min(x0, x1), y, max(x0, x1), y)
             (strokes if body_only else orth).append(s)
+            if how is not None and not body_only:
+                style[s] = how
         else:
             diag.append((x0, y0, x1, y1))
+
+    def pen(o: dict, key: str = "stroking_color") -> tuple:
+        return (round(float(o.get("linewidth") or 0.0), 2), _color(o, key))
 
     for o in page.lines:
         pts = o.get("pts") or []
         for a, b in zip(pts, pts[1:]):
-            add_seg(a, b)
+            add_seg(a, b, how=pen(o))
 
     rings_small: list[tuple[float, float, float, float]] = []
     for o in page.curves:
@@ -562,7 +796,7 @@ def _gather(page, dot_max: float = DOT_MAX, dot_fill_max: float = DOT_FILL_MAX, 
                 cur = op[1]
         body = any(not is_orth(a, b) for a, b in ps if math.hypot(a[0] - b[0], a[1] - b[1]) >= eps)
         for a, b in ps:
-            add_seg(a, b, body)
+            add_seg(a, b, body, pen(o))
 
     for b in rings_small:
         cx, cy = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
@@ -588,7 +822,17 @@ def _gather(page, dot_max: float = DOT_MAX, dot_fill_max: float = DOT_FILL_MAX, 
             continue
         if w < eps or h < eps:
             # degenerate rect = a line
-            add_seg((x0, y0), (x1, y1))
+            add_seg((x0, y0), (x1, y1), how=pen(o))
+            continue
+        if (o.get("fill") and min(w, h) <= 3 * thin_max and max(w, h) >= 4 * min(w, h)
+                and max(w, h) > INTERNAL_MAX * scale):
+            # a long slim filled rectangle is a thick wire drawn as an area (bus, power trace): its
+            # centre line is the wire, its thickness the line width
+            how = (round(min(w, h), 2), _color(o, "non_stroking_color"))
+            if w >= h:
+                add_seg((x0, (y0 + y1) / 2), (x1, (y0 + y1) / 2), how=how)
+            else:
+                add_seg(((x0 + x1) / 2, y0), ((x0 + x1) / 2, y1), how=how)
             continue
         if min(w, h) <= thin_max and max(w, h) >= 4 * min(w, h):
             bars.append((x0, y0, x1, y1))  # a thick stroke drawn as a slim rectangle (capacitor plate)
@@ -607,7 +851,7 @@ def _gather(page, dot_max: float = DOT_MAX, dot_fill_max: float = DOT_FILL_MAX, 
 
         orth[:] = [s for s in orth if not (on_border(s[0], s[1]) or on_border(s[2], s[3]))]
         boxes[:] = [b for b in boxes if not any(on_border(x, y) for x in (b[0], b[2]) for y in (b[1], b[3]))]
-    return orth, diag, curves, boxes, dots, tris, strokes, bars, rings
+    return orth, diag, curves, boxes, dots, tris, strokes, bars, rings, style
 
 
 def _box_edge_dist(px: float, py: float, b: tuple) -> float:
@@ -675,8 +919,8 @@ def vector_primitives(page, scale: Optional[float] = None) -> Primitives:
     # text flow: a CAD label is one text object; y-clustering chains rows ~1.5 pt apart (tiny labels
     # between normal ones) and then breaks the labels on that "line" into single characters
     words = page_words(page, floor * 0.99, scale)
-    orth, diag, curves, boxes, dots, tris, strokes, bars, rings = _gather(page, DOT_MAX * scale, DOT_FILL_MAX * scale, THIN_MAX * scale)
-    return Primitives(orth, diag, curves, boxes, dots, words, tol=TOL * scale, colinear_tol=0.05 * scale, scale=scale, tris=tris, text_size=ts, strokes=strokes, bars=bars, rings=rings)
+    orth, diag, curves, boxes, dots, tris, strokes, bars, rings, style = _gather(page, DOT_MAX * scale, DOT_FILL_MAX * scale, THIN_MAX * scale)
+    return Primitives(orth, diag, curves, boxes, dots, words, tol=TOL * scale, colinear_tol=0.05 * scale, scale=scale, tris=tris, text_size=ts, strokes=strokes, bars=bars, rings=rings, wire_style=style)
 
 
 def page_primitives(page, scale: Optional[float] = None, logo_sizes: frozenset = frozenset()) -> Primitives:
@@ -1057,6 +1301,7 @@ def build_page(prims: Primitives, pno: int, pw: float, ph: float, refdes_color_h
         orth = keep
 
     n = len(orth)
+    _say(f"joining {_plural(n, 'wire segment')} into nets")
     uf = UnionFind()
     for i in range(n):
         uf.find(i)
@@ -1067,33 +1312,114 @@ def build_page(prims: Primitives, pno: int, pw: float, ph: float, refdes_color_h
     def horiz(i: int) -> bool:
         return abs(orth[i][1] - orth[i][3]) <= abs(orth[i][0] - orth[i][2])
 
-    # endpoint coincidence + colinear overlap. An end where every line met runs back the same way
-    # (a wire drawn over a pin line from its tip) is still a loose end of the drawing
+    # Where wires meet, the legs decide (circuit drawing convention): 2 legs are a bend or a
+    # continuation, 3 legs (a T) join all three, 4 legs are two wires crossing -- only the straight
+    # pairs go on. A junction dot always joins (below). An end where every line met runs back the
+    # same way (a wire drawn over a pin line from its tip) is still a loose end of the drawing.
+    style = prims.wire_style
+
+    def half_w(i: int) -> float:
+        st = style.get(orth[i])
+        return 0.5 * st[0] if st and st[0] > 2 * tol else 0.0
+
+    def leg_dirs(j: int, px: float, py: float, reach: float) -> list[tuple[int, int]]:
+        """Directions (unit axis steps) in which line j leaves point P: one from an end, two through."""
+        a0, b0, a1, b1 = orth[j]
+        h = horiz(j)
+        d = (1, 0) if h else (0, 1)
+        if math.hypot(px - a0, py - b0) <= reach:
+            return [d]
+        if math.hypot(px - a1, py - b1) <= reach:
+            return [(-d[0], -d[1])]
+        return [d, (-d[0], -d[1])]
+
     endpoint_links = [[0, 0] for _ in range(n)]  # per seg, per end: number of connections
+    t_cands: list[tuple[int, int, int]] = []  # (seg, end, line it ends on mid-way)
     for i, (x0, y0, x1, y1) in enumerate(orth):
         for e, (px, py) in enumerate(((x0, y0), (x1, y1))):
             ox, oy = (x1, y1) if e == 0 else (x0, y0)
             L = math.hypot(px - ox, py - oy) or 1.0
             ux, uy = (px - ox) / L, (py - oy) / L
-            for j in sgrid.query(px - tol, py - tol, px + tol, py + tol):
+            own = (round(-ux), round(-uy))
+            ends: list[int] = []
+            through: list[int] = []
+            hw_i = half_w(i)
+            q = tol + max(hw_i, 3 * tol)
+            for j in sgrid.query(px - q, py - q, px + q, py + q):
                 if j == i:
                     continue
                 a0, b0, a1, b1 = orth[j]
-                if math.hypot(px - a0, py - b0) <= tol or math.hypot(px - a1, py - b1) <= tol:
-                    uf.union(i, j)
-                    if horiz(i) != horiz(j) or max((a0 - px) * ux + (b0 - py) * uy, (a1 - px) * ux + (b1 - py) * uy) > tol:
-                        endpoint_links[i][e] += 1
+                reach = tol + max(hw_i, half_w(j))
+                if math.hypot(px - a0, py - b0) <= reach or math.hypot(px - a1, py - b1) <= reach:
+                    ends.append(j)
                 elif horiz(i) == horiz(j) and _pt_seg_dist(px, py, a0, b0, a1, b1) <= col_tol:
                     uf.union(i, j)  # colinear overlap -> continuation
                     endpoint_links[i][e] += 1
-                elif (
-                    t_min is not None
-                    and horiz(i) != horiz(j)
-                    and max(a1 - a0, b1 - b0) >= t_min
-                    and _pt_seg_dist(px, py, a0, b0, a1, b1) <= tol
-                ):
-                    uf.union(i, j)
+                elif horiz(i) != horiz(j) and _pt_seg_dist(px, py, a0, b0, a1, b1) <= reach:
+                    through.append(j)
+            dirs = {own}
+            for j in ends + through:
+                dirs.update(leg_dirs(j, px, py, tol + max(hw_i, half_w(j))))
+            crossing = len(dirs) >= 4
+            for j in ends:
+                if crossing and horiz(j) != horiz(i):
+                    continue  # two wires crossing at a point where both are split: only straight pairs
+                a0, b0, a1, b1 = orth[j]
+                uf.union(i, j)
+                if horiz(i) != horiz(j) or max((a0 - px) * ux + (b0 - py) * uy, (a1 - px) * ux + (b1 - py) * uy) > tol:
                     endpoint_links[i][e] += 1
+            if not crossing:
+                for j in through:
+                    a0, b0, a1, b1 = orth[j]
+                    if t_min is not None:  # scans: a wire this long is wiring
+                        if max(a1 - a0, b1 - b0) >= t_min:
+                            uf.union(i, j)
+                            endpoint_links[i][e] += 1
+                    else:
+                        t_cands.append((i, e, j))
+
+    # A T on a vector page: the end joins the line it meets when that line is wiring, not a symbol's
+    # drawing -- part of a wire run (a lone stroke with both ends free is a symbol's bar: a push
+    # button's contact bar under its plunger, a capacitor plate, ground bars), not a closed outline
+    # (a body drawn as lines, every end tied), not inside a symbol's body outline (a part's internal
+    # drawing), and drawn with the same pen (line width and colour) when both are known: a symbol's
+    # pin leads end on its thicker body bar
+    if t_cands:
+        g_open: dict[int, bool] = defaultdict(bool)
+        g_segs: Counter = Counter()
+        g_box: dict[int, list[float]] = {}
+        for k in range(n):
+            r = uf.find(k)
+            g_open[r] |= 0 in endpoint_links[k]
+            g_segs[r] += 1
+            s = orth[k]
+            b = g_box.setdefault(r, [s[0], s[1], s[2], s[3]])
+            b[0], b[1], b[2], b[3] = min(b[0], s[0]), min(b[1], s[1]), max(b[2], s[2]), max(b[3], s[3])
+        bgr = Grid(10.0)
+        for k, b in enumerate(boxes):
+            bgr.add(k, *b)
+
+        def in_body(px: float, py: float) -> bool:
+            return any(b[0] + tol < px < b[2] - tol and b[1] + tol < py < b[3] - tol
+                       for b in (boxes[k] for k in bgr.query(px, py, px, py)))
+
+        def same_pen(i: int, j: int) -> bool:
+            # colour only: a thin stub ending on a thick bus is a T like any other (3 legs join);
+            # width decides only which straight pairs go on at a 4-leg crossing
+            si, sj = style.get(orth[i]), style.get(orth[j])
+            return not si or not sj or si[1] == sj[1]
+
+        def wiring(j: int) -> bool:
+            r = uf.find(j)
+            b = g_box[r]
+            return g_open[r] and g_segs[r] >= 2 and max(b[2] - b[0], b[3] - b[1]) > internal_max
+
+        # every T is judged on the wiring as drawn, before any T joins it to more
+        accept = [(i, e, j) for i, e, j in t_cands
+                  if wiring(j) and same_pen(i, j) and not in_body(*((orth[i][0], orth[i][1]) if e == 0 else (orth[i][2], orth[i][3])))]
+        for i, e, j in accept:
+            uf.union(i, j)
+            endpoint_links[i][e] += 1
 
     # T-junctions at dots. A dot that only one line reaches joins nothing: it is symbol graphics
     # (the corner dots of a bridge rectifier), and the line ending in it stays a loose pin end
@@ -1344,7 +1670,8 @@ def build_page(prims: Primitives, pno: int, pw: float, ph: float, refdes_color_h
 
     def blade_over(px: float, py: float, ux: float, uy: float) -> list[int]:
         """An open switch contact: a slanted blade hinged further in on this pin's axis lifts its
-        free end right over the pin end, however long the blade (the gap is the blade's rise)."""
+        free end over the pin end, however long the blade (the gap is the blade's rise). The free
+        end may stop short of the pin end or overshoot it by up to a quarter of the blade's reach."""
         for k in egrid.query(px - internal_max, py - internal_max, px + internal_max, py + internal_max):
             if elems[k][0] != "D":
                 continue
@@ -1352,12 +1679,14 @@ def build_page(prims: Primitives, pno: int, pw: float, ph: float, refdes_color_h
             for (ax, ay), (bx, by) in (((g[0], g[1]), (g[2], g[3])), ((g[2], g[3]), (g[0], g[1]))):
                 along_a, off_a = (ax - px) * ux + (ay - py) * uy, abs((ay - py) * ux - (ax - px) * uy)
                 along_b, off_b = (bx - px) * ux + (by - py) * uy, abs((by - py) * ux - (bx - px) * uy)
-                if off_a <= tol and along_a > tol and abs(along_b) <= tol and tol < off_b <= along_a + tol:
+                if off_a <= tol and along_a > tol and abs(along_b) <= max(tol, 0.25 * along_a) \
+                        and max(tol, 0.08 * along_a) < off_b <= along_a + tol:
                     return [k]
         return []
 
     # terminals = dangling ends (of non-body nets) that touch a body element -- or that point at
     # one within PIN_GAP (symbols such as relay contacts leave a small gap after the pin line)
+    _say("finding symbols and their pins")
     terminals: list[Terminal] = []
     term_at: set[tuple] = set()
     for i, e, px, py in dangling:
@@ -1543,6 +1872,7 @@ def build_page(prims: Primitives, pno: int, pw: float, ph: float, refdes_color_h
         return best
 
     # ---------------------------------------------------------------- words
+    _say(f"reading pin numbers, designators and net names ({_plural(len(terminals), 'pin')})")
     # pin numbers: text right beside a terminal's pin line -- the straight run of wire that ends at
     # the pin, followed back through colinear pieces (exports split a stub at every text anchor)
     # up to PIN_RUN_MAX; the number nearest the symbol end wins
@@ -1982,6 +2312,230 @@ def build_page(prims: Primitives, pno: int, pw: float, ph: float, refdes_color_h
         else:
             cl_refdes[r].append(f"BOX{pno}.{nblock}")
 
+    # a symbol DRAWN as a switch is a part even with no designator beside it (switches of an off-board
+    # instrument or a multiplexer drawn as bare contacts). Symbols drawn close together (a force and a
+    # sense switch side by side, a tight column of mux switches) merge into one cluster, so every
+    # unnamed cluster is searched for switches: two of its pins entering from opposite sides on one
+    # axis with a contact blade or round contacts between them. Each becomes its own part, named
+    # SW?<page>.<n> like unannotated parts; the cluster's other pins stay as they were.
+    nsw = 0
+    sw_made: set[int] = set()
+    next_cl = max(list(cl_bbox) + [t.cluster for t in terminals] + [0]) + 1
+
+    def pair_shape(ti: int, tj: int, el: list, others: Iterable[Terminal] = ()) -> Optional[tuple[dict, list, tuple, float]]:
+        """(shape, elements, bbox, pin distance) of what is drawn between two pins facing each other on
+        one line; None when the pins do not face each other or nothing is drawn between them.
+        ``others``: the symbol's other pins -- strokes nearer another pin row belong to that row."""
+        a, b = terminals[ti], terminals[tj]
+        if a.dx * b.dx + a.dy * b.dy > -0.9:
+            return None
+        vx, vy = b.x - a.x, b.y - a.y
+        dist = math.hypot(vx, vy)
+        if dist <= 0 or (vx * a.dx + vy * a.dy) < 0.9 * dist or abs(vx * a.dy - vy * a.dx) > 0.25 * dist:
+            return None
+        horiz_ab = abs(vx) >= abs(vy)
+        mid = (a.y + b.y) / 2 if horiz_ab else (a.x + b.x) / 2
+        lo, hi = (min(a.x, b.x), max(a.x, b.x)) if horiz_ab else (min(a.y, b.y), max(a.y, b.y))
+        lim = 0.45 * dist
+        rows_ = [abs((o.y if horiz_ab else o.x) - mid) for o in others]
+        rows_ = [g_ for g_ in rows_ if g_ > tol]
+        if rows_:
+            lim = min(lim, 0.5 * min(rows_))
+        sel = []
+        for kind, eb in el:
+            along_c = (eb[0] + eb[2]) / 2 if horiz_ab else (eb[1] + eb[3]) / 2
+            across_c = (eb[1] + eb[3]) / 2 if horiz_ab else (eb[0] + eb[2]) / 2
+            if lo - 0.05 * dist <= along_c <= hi + 0.05 * dist and abs(across_c - mid) <= lim:
+                sel.append((kind, eb))
+        if not sel:
+            return None
+        shape = dict(Counter("O" if kind in ("L", "P") else kind for kind, _ in sel))
+        shape.update(_shape_marks(sel, [a, b], False))
+        bb = (min([e[1][0] for e in sel] + [a.x, b.x]), min([e[1][1] for e in sel] + [a.y, b.y]),
+              max([e[1][2] for e in sel] + [a.x, b.x]), max([e[1][3] for e in sel] + [a.y, b.y]))
+        return shape, sel, bb, dist
+
+    # an OPEN switch is often drawn as two pieces that do not touch (the blade lifted off the far
+    # contact): two one-pin pieces whose pins face each other on one line, every stroke of both lying
+    # between the pins and together drawn as a switch, are one symbol
+    tgrid1 = Grid(10.0)
+    halves = {}
+    for r, tis in by_cluster.items():
+        if r not in cl_refdes and not cl_isbox[r] and len(tis) == 1 and cl_elems.get(r):
+            t = terminals[tis[0]]
+            halves[r] = tis[0]
+            tgrid1.add(r, t.x, t.y, t.x, t.y)
+    reach_ = local_span
+    pairs_h = []
+    for r, ti in halves.items():
+        t = terminals[ti]
+        for r2 in tgrid1.query(t.x - reach_, t.y - reach_, t.x + reach_, t.y + reach_):
+            if r2 <= r or r2 not in halves:
+                continue
+            el = cl_elems[r] + cl_elems[r2]
+            got_ = pair_shape(ti, halves[r2], el)
+            if got_ is None or len(got_[1]) != len(el) or got_[3] > reach_:
+                continue  # a piece with strokes outside the span between the pins is something else
+            shape, _sel, bb, dist = got_
+            if shape_kind(Component(pno, [], bb, False, terminals=[ti, halves[r2]], shape=shape)) == "switch":
+                pairs_h.append((dist, r, r2))
+    joined: set[int] = set()
+    for _dist, r, r2 in sorted(pairs_h):
+        if r in joined or r2 in joined:
+            continue
+        joined |= {r, r2}
+        cl_elems[r] = cl_elems[r] + cl_elems.pop(r2)
+        b, b2 = cl_bbox[r], cl_bbox[r2]
+        cl_bbox[r] = [min(b[0], b2[0]), min(b[1], b2[1]), max(b[2], b2[2]), max(b[3], b2[3])]
+        terminals[halves[r2]].cluster = r
+        by_cluster[r] = by_cluster[r] + by_cluster.pop(r2)
+    # strokes of no symbol (no pin ends on them): switches drawn INSIDE a box whose pins sit on the
+    # outline have their blades here, apart from the box
+    loose_el = [(e[0], elem_bbox(e)) for k, e in enumerate(elems) if cuf.find(k) not in cl_elems]
+    loose_ids = {id(e) for e in loose_el}
+    for r, tis in list(by_cluster.items()):
+        # two switches drawn tight together (force/sense pairs) can merge into one named cluster: a
+        # cluster with two blades and four pins is split like an unnamed one
+        named_split = (r in cl_refdes and r not in sw_made and not cl_isbox[r] and len(tis) >= 4
+                       and sum(1 for e in cl_elems.get(r, []) if e[0] == "D") >= 2)
+        if (r in cl_refdes and not named_split) or len(tis) < 2:
+            continue
+        made: list[int] = []
+        outline: list = []
+        el = cl_elems.get(r, [])
+        if cl_isbox[r]:
+            # an unnamed box (a multiplexer / switch block drawn as a rectangle): search what is drawn
+            # inside it, without its outline
+            b = cl_bbox[r]
+            area = max(1e-6, (b[2] - b[0]) * (b[3] - b[1]))
+            outline = [e for e in el if e[0] == "B" and (e[1][2] - e[1][0]) * (e[1][3] - e[1][1]) >= 0.5 * area]
+            el = [e for e in el if e not in outline] + [
+                e for e in loose_el if b[0] <= e[1][0] and e[1][2] <= b[2] and b[1] <= e[1][1] and e[1][3] <= b[3]]
+        cands = []
+        for i, ti in enumerate(tis):
+            for tj in tis[i + 1:]:
+                got_ = pair_shape(ti, tj, el, [terminals[x] for x in tis if x not in (ti, tj)])
+                if got_ is None:
+                    continue
+                shape, sel, bb, dist = got_
+                if shape_kind(Component(pno, [], bb, False, terminals=[ti, tj], shape=shape)) == "switch":
+                    cands.append((dist, ti, tj, sel, bb))
+        used: set[int] = set()
+        chosen = []
+        for dist, ti, tj, sel, bb in sorted(cands, key=lambda c: c[0]):
+            if ti in used or tj in used:
+                continue
+            used |= {ti, tj}
+            chosen.append((ti, tj))
+        if not chosen:
+            continue
+        if named_split and 2 * len(chosen) != len(tis):
+            continue  # a named symbol is split only into whole switches (a relay keeps its coil)
+        if len(tis) == 2 and not cl_isbox[r]:
+            nsw += 1
+            cl_refdes[r].append(f"SW?{pno}.{nsw}")
+            sw_made.add(r)
+            continue
+
+        def axis_gap(e, ti: int, tj: int) -> Optional[float]:
+            """Distance of element e from the line between the pins, None if beside their span."""
+            a, b = terminals[ti], terminals[tj]
+            h = abs(b.x - a.x) >= abs(b.y - a.y)
+            lo, hi = sorted((a.x, b.x) if h else (a.y, b.y))
+            al = (e[1][0] + e[1][2]) / 2 if h else (e[1][1] + e[1][3]) / 2
+            ac = (e[1][1] + e[1][3]) / 2 if h else (e[1][0] + e[1][2]) / 2
+            dist = hi - lo
+            gap = abs(ac - ((a.y + b.y) / 2 if h else (a.x + b.x) / 2))
+            return gap if lo - 0.05 * dist <= al <= hi + 0.05 * dist and gap <= 0.45 * dist else None
+
+        # each drawn element goes to the nearest switch (neighbours drawn close share no strokes)
+        owned: dict[int, list] = defaultdict(list)
+        rest = []
+        for e in el:
+            gaps_ = [(g_, k) for k, (ti, tj) in enumerate(chosen) if (g_ := axis_gap(e, ti, tj)) is not None]
+            if gaps_:
+                owned[min(gaps_)[1]].append(e)
+            else:
+                rest.append(e)
+        # a switch is a drawing of its own: if a stroke left over in the cluster touches it, or another
+        # pin of the cluster ends on its strokes, it is a piece of a bigger symbol (an op-amp's triangle
+        # between two facing pins, its supply pins ending on the triangle's sides), not a switch
+        while True:
+            paired = {ti for k in owned for ti in chosen[k]}
+            others = [terminals[ti] for ti in tis if ti not in paired]
+            bad = [k for k, es in owned.items()
+                   if any(_bbox_gap(e[1], x[1]) <= part_gap for e in es for x in rest)
+                   or any(_pt_bbox_dist(t.x, t.y, e[1]) <= tol for e in es for t in others)]
+            if not bad:
+                break
+            for k in bad:
+                rest.extend(owned.pop(k))
+        for k, (ti, tj) in enumerate(chosen):
+            if k not in owned:
+                continue
+            sel = owned[k]
+            a, b = terminals[ti], terminals[tj]
+            shape = dict(Counter("O" if kind in ("L", "P") else kind for kind, _ in sel))
+            shape.update(_shape_marks(sel, [a, b], False))
+            bb = (min([e[1][0] for e in sel] + [a.x, b.x]), min([e[1][1] for e in sel] + [a.y, b.y]),
+                  max([e[1][2] for e in sel] + [a.x, b.x]), max([e[1][3] for e in sel] + [a.y, b.y]))
+            if shape_kind(Component(pno, [], bb, False, terminals=[ti, tj], shape=shape)) != "switch":
+                rest.extend(sel)
+                continue
+            nsw += 1
+            nr, next_cl = next_cl, next_cl + 1
+            cl_refdes[nr].append(f"SW?{pno}.{nsw}")
+            sw_made.add(nr)
+            cl_elems[nr] = list(sel)
+            cl_bbox[nr] = list(bb)
+            cl_isbox[nr] = False
+            terminals[ti].cluster = terminals[tj].cluster = nr
+            made.append(nr)
+        cl_elems[r] = outline + [e for e in rest if id(e) not in loose_ids]
+        if named_split and made:
+            # each designator of the merged cluster goes to the switch it sits nearest to
+            ws = [k for k, (_d, r_) in best_of.items() if r_ == r and ref_name.get(k) in cl_refdes[r]]
+            got_k: set[int] = set()
+            got_r: set[int] = set()
+            for dd, k, nr in sorted((_bbox_gap(words[k].bbox, tuple(cl_bbox[nr])), k, nr) for k in ws for nr in made):
+                if k in got_k or nr in got_r:
+                    continue
+                got_k.add(k)
+                got_r.add(nr)
+                cl_refdes[nr] = [ref_name[k]]
+                best_of[k] = (dd, nr)
+            keep = [ref_name[k] for k in ws if k not in got_k]
+            if any(terminals[ti].cluster == r for ti in tis):
+                cl_refdes[r] = keep or list(cl_refdes[r])
+            else:
+                cl_refdes.pop(r, None)
+                for k in ws:
+                    if k not in got_k:
+                        words[k].role = ""
+
+    # what every unnamed symbol with 2+ pins looks like, and why no switch was seen in it (for the page
+    # report: the drawing is not shared, so the log must show what the engine saw)
+    unnamed: list[tuple[int, bool, str]] = []
+    left: dict[int, list[int]] = defaultdict(list)
+    for ti, t in enumerate(terminals):
+        left[t.cluster].append(ti)
+    for r, tis in left.items():
+        if r in cl_refdes or len(tis) < 2:
+            continue
+        el = cl_elems.get(r, [])
+        kinds_ = Counter("O" if kind in ("L", "P") else kind for kind, _ in el)
+        desc = " ".join(f"{n}{k}" for k, n in sorted(kinds_.items())) or "no strokes"
+        pairs_ = [p for i, ti in enumerate(tis) for tj in tis[i + 1:] if (p := pair_shape(ti, tj, el)) is not None]
+        if cl_isbox[r]:
+            desc += "; boxed, no switch drawn inside between facing pins"
+        elif not pairs_:
+            desc += "; no two pins face each other with strokes between them"
+        else:
+            shape = min(pairs_, key=lambda p: p[3])[0]
+            marks = " ".join(f"{k}={v}" for k, v in sorted(shape.items()))
+            desc += f"; {len(pairs_)} facing pin pair(s), between the nearest: {marks} (not a switch shape)"
+        unnamed.append((len(tis), bool(cl_isbox[r]), desc))
+
     # anonymous clusters: off-page/power connectors if a label sits on their far side,
     # otherwise part of the nearest refdes'd cluster (e.g. a relay's separate contact circle)
     terms_by_cl: dict[int, list[int]] = defaultdict(list)
@@ -1996,6 +2550,8 @@ def build_page(prims: Primitives, pno: int, pw: float, ph: float, refdes_color_h
         bb = tuple(cl_bbox[r])
         best, bd = None, join_gap
         for r2 in cl_refdes:
+            if r2 in sw_made:
+                continue  # a switch found by its drawing alone takes no loose pieces
             b2 = tuple(cl_bbox[r2])
             if cl_isbox[r2] and _bbox_gap(bb, b2) > 0:
                 continue
@@ -2090,6 +2646,8 @@ def build_page(prims: Primitives, pno: int, pw: float, ph: float, refdes_color_h
         bb = cl_bbox[r]
         best, bd = None, 4.0 * S
         for r2 in cl_refdes:
+            if r2 in sw_made:
+                continue
             d = _bbox_gap(tuple(bb), tuple(cl_bbox[r2]))
             if d < bd:
                 best, bd = r2, d
@@ -2105,13 +2663,22 @@ def build_page(prims: Primitives, pno: int, pw: float, ph: float, refdes_color_h
         if not cl_isbox[r]:
             for b_ in {unit_base(t) for t in refs}:
                 by_base[b_].append(r)
+    nt_cl = Counter(t.cluster for t in terminals)
+
+    def whole_switch(r: int) -> bool:
+        """A complete switch drawing of its own: two pins and a blade (F/S pairs stay two parts)."""
+        return nt_cl[r] == 2 and any(k == "D" for k, _ in cl_elems.get(r, []))
+
     for r in list(cl_refdes):
         if r not in cl_refdes or cl_isbox[r]:
             continue
         for r2 in {q for t in cl_refdes[r] for q in by_base.get(unit_base(t), ())}:
             if r2 == r or r2 not in cl_refdes:
                 continue
+            if whole_switch(r) and whole_switch(r2):
+                continue
             if not set(cl_refdes[r]) & set(cl_refdes[r2]) and _bbox_gap(tuple(cl_bbox[r]), tuple(cl_bbox[r2])) <= join_gap:
+                nt_cl[r] += nt_cl.pop(r2, 0)
                 cl_refdes[r] += cl_refdes.pop(r2)
                 cl_elems[r].extend(cl_elems.pop(r2, []))
                 b, b2 = cl_bbox[r], cl_bbox[r2]
@@ -2150,10 +2717,12 @@ def build_page(prims: Primitives, pno: int, pw: float, ph: float, refdes_color_h
                 got[t] = [ti]
                 used_t.add(ti)
         split_terms[r] = sorted(got.items())
+    _say("recognising the parts from their drawn shapes")
     comps: list[Component] = []
     cl_comp: dict[int, int] = {}
     for r, refs in cl_refdes.items():
         shape = dict(Counter("O" if kind in ("L", "P") else kind for kind, _ in cl_elems.get(r, [])))
+        shape.update(_shape_marks(cl_elems.get(r, []), [t for t in terminals if t.cluster == r], bool(cl_isbox[r])))
         if r in split_terms:
             for name, tis in split_terms[r]:
                 t0 = terminals[tis[0]]
@@ -2250,7 +2819,7 @@ def build_page(prims: Primitives, pno: int, pw: float, ph: float, refdes_color_h
     seg_net = [uf.find(i) for i in range(n)]
     return PageNetlist(
         pno, pw, ph, orth, seg_net, terminals, comps, labels, words, prims.source, refdes_color, S, prims.text_size,
-        ocr_regions=list(getattr(prims, "ocr_regions", ())),
+        ocr_regions=list(getattr(prims, "ocr_regions", ())), unnamed=unnamed,
     )
 
 
@@ -2573,6 +3142,110 @@ def _pdfium_dest_point(R, dest, page_height: float) -> Optional[tuple[float, flo
     return float(x.value), page_height - float(y.value)
 
 
+@dataclass
+class SwitchArray:
+    """Switch-shaped symbols wired to one node from one side and drawn as one stack (a column, or a
+    row), each going on to its own net (an unused output is a floating pin): a multiplexer. Found from the drawing and the wiring alone; ``confirms``
+    lists text that says MUX right next to the column or in the page title (it confirms, it is not
+    needed)."""
+    page_idx: int
+    common: tuple  # global net all the switches share (the mux input)
+    switches: list[tuple[int, int]]  # (page_idx, comp_idx), in drawing order (top->bottom)
+    outputs: list[list[tuple]]  # per switch: its other global nets (the mux outputs)
+    orientation: str = "column"  # or "row"
+    confirms: list[str] = field(default_factory=list)
+    paired: bool = False  # stacked in pairs (force/sense): small gap inside each pair, larger between
+
+    @property
+    def size(self) -> int:
+        return len(self.switches)
+
+
+MUX_TEXT = re.compile(r"MUX", re.I)
+MUX_MIN_SWITCHES = 4  # a mux switches one line to 4, 8, 16 ... others; two switches are a force/sense pair
+TITLE_TEXT = 1.8  # a word this many times the page's usual text height is a heading / page title
+
+
+def _page_titles(pn: PageNetlist) -> list[str]:
+    hs = sorted(w.text_height for w in pn.words if w.text_height > 0)
+    if not hs:
+        return []
+    usual = hs[len(hs) // 2]
+    return [w.text for w in pn.words if w.text_height >= TITLE_TEXT * usual]
+
+
+def find_switch_arrays(d: Design, skip_nets: frozenset = frozenset()) -> list[SwitchArray]:
+    """Every multiplexer-like switch column of the design (see SwitchArray). ``skip_nets``: nets
+    never taken as a mux input (power / ground rails)."""
+    on_net: dict[tuple, dict[tuple[int, int], list[int]]] = defaultdict(lambda: defaultdict(list))
+    for pi, ci, c in d.comps():
+        if not c.is_switch:
+            continue
+        pn = d.pages[pi]
+        for ti in c.terminals:
+            on_net[d.gnet(pi, pn.terminals[ti].net)][(pi, ci)].append(ti)
+    out: list[SwitchArray] = []
+    for g, members in on_net.items():
+        if g in skip_nets or len(members) < MUX_MIN_SWITCHES:
+            continue
+        by_page: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for key in members:
+            by_page[key[0]].append(key)
+        for pi, keys in by_page.items():
+            if len(keys) < MUX_MIN_SWITCHES:
+                continue
+            pn = d.pages[pi]
+            outs = []
+            for key in keys:
+                c = pn.components[key[1]]
+                outs.append(sorted({d.gnet(pi, pn.terminals[ti].net) for ti in c.terminals} - {g}))
+            if any(not o for o in outs) or len({tuple(o) for o in outs}) < len(keys):
+                continue  # a switch with no other net, or two switches in parallel: no mux
+            boxes = [pn.components[k[1]].bbox for k in keys]
+            # where each switch sits and how long it is, from its pins (a bbox can include strokes of
+            # a neighbour drawn tight against it)
+            pins = [[pn.terminals[ti] for ti in pn.components[k[1]].terminals] for k in keys]
+            cx = [sum(t.x for t in ps) / len(ps) for ps in pins]
+            cy = [sum(t.y for t in ps) / len(ps) for ps in pins]
+            sizes = [max(max(t.x for t in ps) - min(t.x for t in ps), max(t.y for t in ps) - min(t.y for t in ps))
+                     for ps in pins]
+            size = max(sizes)
+            if size <= 0 or min(sizes) < 0.6 * size:
+                continue  # one mux's switches are drawn alike
+            # a mux is drawn as a stack of switches: a column (stacked vertically) or a row
+            if max(cx) - min(cx) <= 0.6 * size:
+                orientation, along = "column", cy
+            elif max(cy) - min(cy) <= 0.6 * size:
+                orientation, along = "row", cx
+            else:
+                continue
+            order = sorted(range(len(keys)), key=lambda i: along[i])
+            gaps = [along[order[i + 1]] - along[order[i]] for i in range(len(order) - 1)]
+            # force/sense muxes stack their switches in F/S pairs: a small gap inside each pair, a
+            # larger one between the pairs
+            within, between = gaps[0::2], gaps[1::2]
+            paired = (len(keys) % 2 == 0 and between and max(within) <= 2 * min(within)
+                      and min(between) > max(within) and max(between) <= 6 * min(between))
+            if min(gaps) <= 0.05 * size or (max(gaps) > 6 * min(gaps) and not paired):
+                continue  # drawn on top of each other, or not one stack
+            texts: set[str] = set()
+            for key in keys:
+                c = pn.components[key[1]]
+                texts |= set(c.refdes)
+                texts |= {pn.terminals[ti].pin_name or "" for ti in c.terminals}
+            # text right next to the column (a MUX name above it, beside it), and the page title
+            x0, y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+            x1, y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+            texts |= {w.text for w in pn.words
+                      if x0 - size <= w.cx <= x1 + size and y0 - 1.5 * size <= w.cy <= y1 + 0.5 * size}
+            texts |= set(_page_titles(pn))
+            confirms = sorted(t for t in texts if t and MUX_TEXT.search(t))
+            out.append(SwitchArray(pi, g, [keys[i] for i in order], [outs[i] for i in order], orientation, confirms,
+                                   bool(paired) and 2 * max(within) < min(between)))
+    out.sort(key=lambda a: (d.pages[a.page_idx].page, a.switches))
+    return out
+
+
 def _bookmark_pin(path: list[Optional[str]], lv: int) -> Optional[tuple[str, str, str]]:
     """(net, part, pin) of a bookmark that lists a pin of a net: <...>/Nets/<net>/[Pins/]<part>-<pin>
     (also <part>.<pin>), as CAD tools write the netlist into a PDF's outline."""
@@ -2606,6 +3279,9 @@ def pdf_cad_pins(pdf_path: str, pages: Optional[Iterable[int]] = None) -> dict[i
     points: dict[int, dict[str, tuple]] = defaultdict(dict)  # page -> tag -> point the bookmark shows
     doc = pdfium.PdfDocument(pdf_path)
     try:
+        # page height by index without loading the page: a CAD netlist lists thousands of pins, and
+        # loading a schematic page once per pin bookmark took minutes on large boards
+        heights: dict[int, float] = {}
         path: list[Optional[str]] = [None] * 16
         for b in doc.get_toc(max_depth=15):
             lv = b.level
@@ -2623,7 +3299,9 @@ def pdf_cad_pins(pdf_path: str, pages: Optional[Iterable[int]] = None) -> dict[i
                 continue
             tag = f"PI{enc(hit[1])}0{enc(hit[2])}"
             wanted[pno][tag] = hit
-            pt = _pdfium_dest_point(R, dest.raw, doc[pno - 1].get_height())
+            if pno not in heights:
+                heights[pno] = doc.get_page_size(pno - 1)[1]
+            pt = _pdfium_dest_point(R, dest.raw, heights[pno])
             if pt is not None:
                 points[pno][tag] = pt
         out: dict[int, list[tuple[str, str, str, tuple]]] = {}
@@ -2837,6 +3515,7 @@ def _extract_pages(
     with pdfplumber.open(pdf_path) as pdf:
         for pno in pnos:
             _PAGE = pno
+            _say("opening the page (parsing its PDF content)")
             page = pdf.pages[pno - 1]
             prims = page_primitives(page, scale, logo_sizes)
             # (build_page changes the primitives it is given: pickle them first)
@@ -2849,20 +3528,78 @@ def _extract_pages(
     return out
 
 
-def _page_summary(pn: PageNetlist) -> str:
-    nets = len(set(pn.seg_net) | {t.net for t in pn.terminals})
+_KEY_KINDS_SHOWN = 40  # designators listed per kind in a page report line (the live view cuts it to its width)
+_UNNAMED_SHOWN = 12  # unrecognised symbols described per page
+# kinds whose designators are not listed: sheet blocks / connectors and the like (their names say little)
+_UNLISTED_KINDS = {"test point", "fiducial", "mechanical", "unknown", "block", "connector"}
+
+
+def _listing(head: str, items: list[str]) -> str:
+    more = len(items) > _KEY_KINDS_SHOWN
+    return f"{head}: " + ", ".join(items[:_KEY_KINDS_SHOWN]) + (", ..." if more else "")
+
+
+def page_report(pn: PageNetlist, detail: bool = False) -> list[str]:
+    """What was understood on one page, one listing per line: how it was read, the parts by kind,
+    the designators of the active parts / relays / switches of each kind, the nets and the names
+    written on them, and the connector flags that carry nets to other sheets. ``detail``: also
+    describe the unrecognised symbols (identical ones counted once) -- for the log file only."""
+    how = {"raster": "scanned page, read by OCR", "vector+ocr": "vector drawing, its text read by OCR"}.get(
+        pn.source, "vector drawing")
     pics = sum(1 for r in pn.ocr_regions if r[4])
-    return (
-        f"{_plural(len(pn.components), 'part')}, {_plural(nets, 'net')}, {_plural(len(pn.labels), 'net label')}"
-        + (", scanned (OCR)" if pn.source == "raster" else ", text by OCR" if pn.source == "vector+ocr" else "")
-        + (f", {_plural(pics, 'picture')} read by OCR" if pics else "")
-    )
+    out = [how + (f", {_plural(pics, 'embedded picture')} read by OCR" if pics else "")]
+    kinds: Counter = Counter()
+    names: dict[str, list[str]] = defaultdict(list)
+    for c in pn.components:
+        kind = classify(c)[0]
+        kinds[kind] += 1
+        if c.refdes and kind not in _UNLISTED_KINDS:
+            names[kind].append(c.name)
+    if kinds:
+        out.append(f"{_plural(sum(kinds.values()), 'part')}: "
+                   + ", ".join(_kinds_text(n, k) for k, n in kinds.most_common()))
+        for k, _n in kinds.most_common():
+            refs = sorted(names.get(k, []), key=lambda r: (refdes_parts(r)[0], refdes_parts(r)[1], r))
+            if refs:
+                seen = Counter(refs)
+                refs = [r if seen[r] == 1 else f"{r} ({seen[r]}x)" for r in dict.fromkeys(refs)]
+                out.append(_listing(_KIND_PLURALS.get(k, k + "s") if sum(seen.values()) > 1 else k, refs))
+    else:
+        out.append("no parts recognised")
+    pinned = {t.net for t in pn.terminals if t.comp is not None}
+    if pinned:
+        sizes = Counter(t.net for t in pn.terminals if t.comp is not None)
+        joined = sum(1 for n in pinned if sizes[n] >= 2)
+        named = sorted({text for text, net, _w in pn.labels if net in pinned}, key=lambda s: (len(s), s))
+        out.append(_listing(f"{_plural(len(pinned), 'net')}: {joined} join two or more pins, {len(named)} named", named)
+                   if named else f"{_plural(len(pinned), 'net')}: {joined} join two or more pins, none named")
+    flags = sum(1 for t in pn.terminals if t.comp is None and t.mark is not None)
+    if pn.unnamed and detail:
+        # one line per DIFFERENT description, with how many symbols look like that
+        same = Counter((n, k) for n, _b, k in pn.unnamed)
+        out.append(f"{_plural(len(pn.unnamed), 'drawn symbol')} with 2+ pins not taken as parts: "
+                   + "; ".join(f"{c}x {n} pins: {k}" if c > 1 else f"{n} pins: {k}"
+                               for (n, k), c in sorted(same.items(), key=lambda e: (-e[1], -e[0][0]))[:_UNNAMED_SHOWN])
+                   + (" ..." if len(same) > _UNNAMED_SHOWN else ""))
+    elif pn.unnamed:
+        out.append(f"{_plural(len(pn.unnamed), 'unrecognised symbol')} (described in the log file)")
+    if flags:
+        out.append(f"{_plural(flags, 'connector flag')} "
+                   + ("carries its net" if flags == 1 else "carry their nets") + " on to other pages or sheets")
+    return out
+
+
+def _page_summary(pn: PageNetlist) -> str:
+    """Live-view text of a finished page: first line on the page's row, the rest under it."""
+    return "\n".join(page_report(pn))
 
 
 def _rebuild_pages(jobs: list[tuple[int, float, float, bytes]], hint: tuple) -> list[PageNetlist]:
     """Worker: rebuild pages from their pickled primitives with another refdes colour hint."""
+    global _PAGE
     out = []
     for pno, pw, ph, blob in jobs:
+        _PAGE = pno
         _say("reading the designators again in the document's designator colour", page=pno)
         pn = build_page(pickle.loads(blob), pno, pw, ph, hint)
         _say(_page_summary(pn), "done", page=pno)
@@ -2920,19 +3657,25 @@ def _available_memory_mb() -> Optional[int]:
     return int(st.ullAvailPhys // (1024 * 1024))
 
 
-WORKER_MB = 350  # free memory per worker process: ~100 MB peak on vector pages plus the main process's share
-# and headroom (more lets the pool page: on a 7.5 GB laptop with ~0.7 GB free, 4 workers took 92 s
-# on a 126-page schematic and 2 workers 69 s)
+WORKER_MB = 350  # free memory per worker process beyond the first two: workers peak at 180-330 MB on
+# heavy vector pages. Measured on a 7.5 GB laptop, 126-page schematic: 1 worker 137-142 s; 2 workers
+# 69-99 s even with only 0.5-0.9 GB free; 3 workers at 0.9 GB free 121 s and 4 at 0.7 GB 92 s (paging).
 
 
-def default_workers(total_pages: int) -> int:
-    """Physical cores (pdf parsing gains nothing from hyper-threads), at most 8, at least 4 pages
-    per worker, and no more workers than free memory allows (WORKER_MB each incl. the libraries)."""
-    cores = max(1, (os.cpu_count() or 2) // 2)
-    n = max(1, min(cores, 8, total_pages // 4))
+def _physical_cores() -> int:
+    return max(1, (os.cpu_count() or 2) // 2)
+
+
+def default_workers(total_pages: int, pages_per_worker: int = 4) -> int:
+    """Physical cores (pdf parsing gains nothing from hyper-threads), at most 8, at least
+    `pages_per_worker` pages per worker. Workers beyond two need WORKER_MB of free memory each;
+    two are always used when cores and pages allow, since one worker was slower in every
+    measurement, even when memory was short."""
+    cores = _physical_cores()
+    n = max(1, min(cores, 8, total_pages // pages_per_worker))
     free = _available_memory_mb()
     if free is not None:
-        n = max(1, min(n, free // WORKER_MB))
+        n = max(min(n, 2), min(n, free // WORKER_MB))
     return n
 
 
@@ -2995,6 +3738,7 @@ def _extract_design(pdf_path, pages, progress, cancel_check, workers, activity) 
 
     _remove_old_cache()
     pages = list(pages) if pages else None
+    _say("opening the schematic PDF", page=None)
     with pdfplumber.open(pdf_path) as pdf:
         idxs = pages or list(range(1, len(pdf.pages) + 1))
     total = len(idxs)
@@ -3004,12 +3748,16 @@ def _extract_design(pdf_path, pages, progress, cancel_check, workers, activity) 
         free = _available_memory_mb()
         notes.append(
             f"extraction: {workers} parallel page reader(s) for {total} page(s) "
-            f"(physical cores {max(1, (os.cpu_count() or 2) // 2)}"
-            + (f", free memory {free} MB at {WORKER_MB} MB per reader" if free is not None else "")
+            f"(physical cores {_physical_cores()}, logical processors {os.cpu_count() or 1}"
+            + (f", free memory {free} MB at {WORKER_MB} MB per reader beyond two" if free is not None else "")
             + ")"
         )
     else:
         notes.append(f"extraction: {workers} page reader(s) (requested) for {total} page(s)")
+    readers = (
+        f"{workers} pages at a time ({workers} reader processes on {_physical_cores()} CPU cores)"
+        if workers > 1 else f"one page at a time (1 reader process, {_physical_cores()} CPU cores)"
+    )
     _say("finding logos repeated across pages (never OCR'd)", page=None)
     order = list(idxs)  # first page to last
     try:
@@ -3027,6 +3775,7 @@ def _extract_design(pdf_path, pages, progress, cancel_check, workers, activity) 
     if workers <= 1:
         _say("measuring the drawing scale from the text size", page=None)
         scale = document_scale(pdf_path, idxs)
+        _say(f"reading schematic pages, {readers}", page=None)
         for n, pno in enumerate(order, start=1):
             cancelled()
             pn, blob = _extract_pages(pdf_path, [pno], (), scale, logos)[0]
@@ -3036,6 +3785,8 @@ def _extract_design(pdf_path, pages, progress, cancel_check, workers, activity) 
             if progress:
                 progress(n, total)
         hint, redo = _recolour(done)
+        if redo:
+            _say("rechecking designators on schematic pages", page=None)
         for pno in redo:
             cancelled()
             done[pno] = _rebuild_pages([(pno, done[pno].width, done[pno].height, blobs[pno])], hint)[0]
@@ -3082,6 +3833,7 @@ def _extract_design(pdf_path, pages, progress, cancel_check, workers, activity) 
             # costs next to nothing)
             _say("measuring the drawing scale from the text size", page=None)
             scale = _scale_of(s for r in results([pool.submit(_page_text_sizes, pdf_path, [p]) for p in _scale_sample(idxs)]) for s in r)
+            _say(f"reading schematic pages, {readers}", page=None)
             for res in results([pool.submit(_extract_pages, pdf_path, [p], (), scale, logos) for p in order]):
                 for pn, blob in res:
                     done[pn.page] = pn
@@ -3090,6 +3842,8 @@ def _extract_design(pdf_path, pages, progress, cancel_check, workers, activity) 
                 if progress:
                     progress(len(done), total)
             hint, redo = _recolour(done)
+            if redo:
+                _say("rechecking designators on schematic pages", page=None)
             jobs = [pool.submit(_rebuild_pages, [(p, done[p].width, done[p].height, blobs[p])], hint) for p in redo]
             for res in results(jobs):
                 for pn in res:
@@ -3141,5 +3895,6 @@ def _extract_design(pdf_path, pages, progress, cancel_check, workers, activity) 
         if scale is not None
         else "drawing scale: the sample pages had too little text to measure"
     )
+    notes.extend(f"page {p}: " + "; ".join(page_report(done[p], detail=True)) for p in idxs)
     design.notes = notes
     return design

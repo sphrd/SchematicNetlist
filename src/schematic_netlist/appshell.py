@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import multiprocessing
 import os
 import queue
 import re
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 import webbrowser
@@ -26,8 +28,9 @@ from urllib.parse import urlparse
 
 import tkinter as tk
 from tkinter import font as tkfont
+from tkinter import ttk
 
-from PIL import Image, ImageDraw, ImageFont, ImageTk
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageTk
 
 TITLE_H = 36
 CLOSE_HOVER = "#c42b1c"
@@ -297,25 +300,32 @@ def pil_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFon
     return ImageFont.load_default()
 
 
-def comet_frames(size: int, bg: str, color: str = TOKENS["accent"], frames: int = 60, sweep: float = 270.0) -> list[Image.Image]:
+_COMET_INTERVAL_MS = 30
+_COMET_SWEEP = 270.0
+_COMET_STEPS = 28
+_TASK_ICON_SIZE = 20
+
+
+def comet_frames(size: int, bg: str, color: str = TOKENS["accent"], frames: int = 60, sweep: float = _COMET_SWEEP) -> list[Image.Image]:
     """Comet spinner frames (one turn): a line whose tail fades in towards its head; nothing at the
-    head (no dot). Stroke max(2.5, 5*size/64), inset 1.5 strokes."""
+    head (no dot). Keep the inset proportional so small icons retain a visible arc. The fade is one
+    continuous conic gradient cut by one ring, so no size shows the tail as separate dots."""
     s = 4
     n = size * s
     w = max(2.5, 5 * size / 64) * s
-    inset = 1.5 * w
+    inset = min(1.5 * w, 0.16 * n)
     box = (inset, inset, n - inset, n - inset)
-    base = Image.new("RGBA", (n, n), (0, 0, 0, 0))
-    steps, step = 28, sweep / 28
-    for i in range(steps):
+    ring = Image.new("L", (n, n), 0)
+    ImageDraw.Draw(ring).ellipse(box, outline=255, width=int(round(w)))
+    fade = Image.new("L", (n, n), 0)
+    draw = ImageDraw.Draw(fade)
+    steps = max(_COMET_STEPS, int(sweep * 2))
+    step = sweep / steps
+    for i in range(steps):  # painted tail to head, each wedge over the last: no seams
         k = (i + 1) / steps
-        a = int(255 * k * k)
-        if a <= 0:
-            continue
-        layer = Image.new("RGBA", (n, n), (0, 0, 0, 0))
-        ImageDraw.Draw(layer).arc(box, -sweep + i * step, -sweep + (i + 1) * step + 0.6, fill=color + "%02x" % a,
-                                  width=int(round(w)))
-        base.alpha_composite(layer)
+        draw.pieslice((-n, -n, 2 * n, 2 * n), -sweep + i * step, -sweep + (i + 1) * step + 0.5, fill=int(255 * k * k))
+    base = Image.new("RGBA", (n, n), color)
+    base.putalpha(ImageChops.multiply(ring, fade))
     out = []
     for f in range(frames):
         fr = base.rotate(-360.0 * f / frames, resample=Image.BICUBIC)  # clockwise
@@ -337,131 +347,305 @@ class CometSpinner(tk.Label):
             CometSpinner._cache[key] = [ImageTk.PhotoImage(f) for f in comet_frames(size, bg)]
         self._frames = CometSpinner._cache[key]
         self.configure(image=self._frames[0])
-        self._job: Optional[str] = None
-        self._t0 = 0.0
+        _install_comet(self.tk)
 
     def start(self) -> None:
-        if self._job is None:
-            self._t0 = time.monotonic()
-            self._tick()
+        self.tk.call("::scan_comet::start", self._w, (self._w,), tuple(map(str, self._frames)))
 
     def stop(self) -> None:
-        if self._job is not None:
-            self.after_cancel(self._job)
-            self._job = None
-
-    def _tick(self) -> None:
-        t = time.monotonic() - self._t0
-        self.configure(image=self._frames[int(t * len(self._frames)) % len(self._frames)])
-        self._job = self.after(16, self._tick)
+        self.tk.call("::scan_comet::stop", self._w)
 
 
-def check_image(size: int, bg: str) -> Image.Image:
-    """The loading log's check mark (`accent` at ~63 % on `bg`), drawn like the splash's."""
-    s = 4
+def _install_comet(tcl) -> None:
+    if tcl.call("info", "commands", "::scan_comet::tick"):
+        return
+    # Keep frame ticks and row updates in Tk rather than crossing into Python for each widget.
+    tcl.eval(r"""
+namespace eval ::scan_comet {}
+proc ::scan_comet::stop {owner} {
+    variable timer
+    variable targets
+    if {[info exists timer($owner)]} {
+        after cancel $timer($owner)
+        unset timer($owner) targets($owner)
+    }
+}
+proc ::scan_comet::start {owner widgets frames} {
+    variable timer
+    variable targets
+    if {![llength $widgets]} {
+        stop $owner
+        return
+    }
+    set targets($owner) $widgets
+    if {![info exists timer($owner)]} {
+        tick $owner $frames [clock clicks -milliseconds]
+    }
+}
+proc ::scan_comet::tick {owner frames start} {
+    variable timer
+    variable targets
+    if {![winfo exists $owner]} {
+        stop $owner
+        return
+    }
+    set count [llength $frames]
+    set index [expr {(([clock clicks -milliseconds] - $start)*$count/1000) % $count}]
+    set frame [lindex $frames $index]
+    foreach widget $targets($owner) {
+        if {[llength $widget] == 2} {
+            [lindex $widget 0] itemconfigure [lindex $widget 1] -image $frame
+        } else {
+            $widget configure -image $frame
+        }
+    }
+    set timer($owner) [after @interval@ [list ::scan_comet::tick $owner $frames $start]]
+}
+proc ::scan_comet::paint {canvas rows frames check blank done_color active_color reset width} {
+    variable widest
+    variable widths
+    variable indents
+    variable left
+    if {$reset || ![info exists widest($canvas)]} {
+        set widest($canvas) 0
+        set left($canvas) -1
+    }
+    set running {}
+    if {![llength $rows]} {
+        stop $canvas
+        return
+    }
+    set font [$canvas itemcget [lindex $rows 0 1] -font]
+    foreach row $rows {
+        lassign $row icon label state message indent changed
+        if {$state ni {"" done note}} {lappend running [list $canvas $icon]}
+        if {!$changed} continue
+        set limit [expr {$width - $indent - 30}]
+        if {[font measure $font $message] > $limit} {
+            set lo 0
+            set hi [string length $message]
+            while {$lo < $hi} {
+                set mid [expr {($lo + $hi + 1) / 2}]
+                if {[font measure $font "[string range $message 0 [expr {$mid - 1}]]..."] > $limit} {
+                    set hi [expr {$mid - 1}]
+                } else {
+                    set lo $mid
+                }
+            }
+            set message "[string range $message 0 [expr {$lo - 1}]]..."
+        }
+        set indents($canvas,$label) $indent
+        set widths($canvas,$label) [expr {$message eq "" ? 0 : $indent + 26 + [font measure $font $message]}]
+        $canvas itemconfigure $label -text $message -fill [expr {$state in {done note} ? $done_color : $active_color}]
+        if {$state eq "done"} {
+            $canvas itemconfigure $icon -image $check
+        } elseif {$state in {"" note}} {
+            $canvas itemconfigure $icon -image $blank
+        } elseif {[$canvas itemcget $icon -image] in [list $blank $check]} {
+            $canvas itemconfigure $icon -image [lindex $frames 0]
+        }
+    }
+    # Rows stay left-aligned to each other; the block is centred on its widest line so far this run
+    # (it only grows, so the list never drifts sideways while the text changes).
+    foreach row $rows {
+        set label [lindex $row 1]
+        if {$widths($canvas,$label) > $widest($canvas)} {set widest($canvas) $widths($canvas,$label)}
+    }
+    set x0 [expr {max(0, ($width - $widest($canvas)) / 2)}]
+    set all [expr {$x0 != $left($canvas)}]
+    set left($canvas) $x0
+    foreach row $rows {
+        lassign $row icon label state message indent changed
+        if {!$all && !$changed} continue
+        set y [lindex [$canvas coords $icon] 1]
+        $canvas coords $icon [expr {$x0 + $indent}] $y
+        $canvas coords $label [expr {$x0 + $indent + 26}] $y
+    }
+    start $canvas $running $frames
+}
+""".replace("@interval@", str(_COMET_INTERVAL_MS)))
+
+
+def check_image(size: int, bg: str, amount: float = 0.63) -> Image.Image:
+    """The loading log's check mark (`accent` at `amount` on `bg`, ~63 % by default), drawn like the
+    splash's: the same three points and 1.6-unit stroke on a 14-unit grid, round caps and joins, so
+    any size is the same tick scaled."""
+    s = 8
     img = Image.new("RGB", (size * s, size * s), bg)
     k = size * s / 14.0
     pts = [(2.1 * k, 8.05 * k), (5.4 * k, 11.35 * k), (11.45 * k, 3.65 * k)]
-    ImageDraw.Draw(img).line(pts, fill=_mix(bg, TOKENS["accent"], 0.63), width=int(round(1.6 * k)), joint="curve")
+    fill = _mix(bg, TOKENS["accent"], amount)
+    r = 0.8 * k
+    draw = ImageDraw.Draw(img)
+    draw.line(pts, fill=fill, width=int(round(2 * r)))
+    for x, y in pts:  # round caps and a round joint, like Tk's -capstyle round -joinstyle round
+        draw.ellipse((x - r, y - r, x + r, y + r), fill=fill)
     return img.resize((size, size), Image.LANCZOS)
 
 
 class ActivityLog(tk.Frame):
-    """Live list of what is being worked on, like the splash's loading log: one line per item (a page,
-    or a document-wide step); the current ones with a small trailing-line spinner and `muted` text,
-    finished ones with a check mark and `disabled_fg` text. Shows the latest ``rows`` items; an
-    item's line is updated in place."""
+    """Live phase and page activity of the whole run: every phase with its finished pages under it
+    in page order, and the pages still being read (one per parallel reader) last. A page's
+    report text can have several lines: the first is its row, the rest are detail rows under it,
+    one row per line, cut with "..." where it is wider than the list. At least `rows` rows are
+    visible and the list grows with the height it is given (pack it with fill="y", expand=True);
+    the rest scroll (wheel, touchpad, pill scrollbar), and the view follows the newest row unless
+    the user scrolled up. Rows are canvas items, so fast scrolling never tears them."""
 
-    def __init__(self, parent: tk.Misc, bg: str, rows: int = 8, width: int = 64) -> None:
+    WIDTH = 560
+    ROW_H = 22
+    GUTTER = 14
+
+    def __init__(self, parent: tk.Misc, bg: str, rows: int = 8) -> None:
         super().__init__(parent, bg=bg)
-        self._bg, self._n = bg, rows
-        key = (12, bg)
+        _install_comet(self.tk)
+        self._bg = bg
+        size = _TASK_ICON_SIZE
+        key = (size, bg)
         if key not in CometSpinner._cache:
-            CometSpinner._cache[key] = [ImageTk.PhotoImage(f) for f in comet_frames(12, bg)]
-        self._spin = CometSpinner._cache[key]
-        self._check = ImageTk.PhotoImage(check_image(14, bg))
-        self._blank = ImageTk.PhotoImage(Image.new("RGB", (14, 14), bg))
-        self._rows = []
-        for _ in range(rows):
-            row = tk.Frame(self, bg=bg)
-            row.pack(fill="x", pady=1)
-            icon = tk.Label(row, image=self._blank, bg=bg, bd=0, width=14, height=14)
-            icon.pack(side="left", padx=(0, 6))
-            text = tk.Label(row, text="", bg=bg, fg=TOKENS["muted"], font=("Segoe UI", 9), anchor="w", width=width)
-            text.pack(side="left", fill="x")
-            self._rows.append((icon, text))
-        self._items: dict = {}  # key -> [label, state, text], in the order they started
+            CometSpinner._cache[key] = [ImageTk.PhotoImage(f) for f in comet_frames(size, bg)]
+        self._spin = tuple(map(str, CometSpinner._cache[key]))
+        self._check = ImageTk.PhotoImage(check_image(size, bg))
+        self._blank = ImageTk.PhotoImage(Image.new("RGB", (size, size), bg))
+        self._visible = self.ROW_H * rows
+        # equal gutters on both sides keep the list centred under the overlay's spinner
+        tk.Frame(self, bg=bg, width=self.GUTTER, height=1).pack(side="left", fill="y")
+        self._view = tk.Canvas(
+            self, bg=bg, width=self.WIDTH, height=self._visible, highlightthickness=0, bd=0, yscrollincrement=1,
+        )
+        self._view.pack(side="left", fill="y")
+        gutter = tk.Frame(self, bg=bg, width=self.GUTTER, height=1)
+        gutter.pack_propagate(False)
+        gutter.pack(side="left", fill="y")
+        self._bar = ttk.Scrollbar(gutter, orient="vertical", command=self._view.yview)
+        self._view.configure(yscrollcommand=self._bar.set)
+        self._view.bind("<Configure>", self._on_resize)
+        self._height = 0
+        for w in (self, self._view):
+            self._bind_scroll(w)
+        self._rows: list[tuple[int, int]] = []  # canvas item ids (icon, text)
+        self._displayed: list[tuple[str, str, int] | None] = []
+        self._items: dict[tuple[int, int | None], tuple[str, str, str]] = {}
         self._doc = 0
-        self._job: Optional[str] = None
-        self._t0 = time.monotonic()
+        self._count = 0
+        self._font = tkfont.Font(self, family="Segoe UI", size=9)
+        self._set_height(0)
+
+    def _bind_scroll(self, widget: tk.Misc) -> None:
+        # "break" keeps the app's page-wide bind_all handlers from scrolling the window behind
+        widget.bind("<MouseWheel>", self._on_wheel)
+        with contextlib.suppress(tk.TclError):  # <TouchpadScroll> exists from Tk 9
+            widget.bind("<TouchpadScroll>", self._on_touchpad)
+
+    def _scrolls(self) -> bool:
+        return self._height > self._visible
+
+    def _on_resize(self, event) -> None:
+        if event.height == self._visible:
+            return
+        follow = self._view.yview()[1] >= 0.999
+        self._visible = event.height
+        self._set_height(self._count, force=True)
+        if follow:
+            self._view.yview_moveto(1.0)
+
+    def _on_wheel(self, event) -> str:
+        if self._scrolls():
+            self._view.yview_scroll(int(-event.delta * 0.4), "units")
+        return "break"
+
+    def _on_touchpad(self, event) -> str:
+        if self._scrolls():
+            _dx, dy = self.tk.splitlist(self.tk.call("tk::PreciseScrollDeltas", event.delta))
+            self._view.yview_scroll(-int(float(dy)), "units")
+        return "break"
+
+    def _add_row(self) -> None:
+        y = len(self._rows) * self.ROW_H + self.ROW_H // 2
+        icon = self._view.create_image(0, y, image=self._blank, anchor="w")
+        text = self._view.create_text(26, y, text="", fill=TOKENS["muted"], font=self._font, anchor="w")
+        self._rows.append((icon, text))
+        self._displayed.append(None)
+
+    def _set_height(self, count: int, force: bool = False) -> None:
+        height = max(self._visible, self.ROW_H * count)
+        if height == self._height and not force:
+            return
+        self._height = height
+        self._view.configure(scrollregion=(0, 0, self.WIDTH, height))
+        if self._scrolls():
+            self._bar.pack(fill="y", expand=True)
+        else:
+            self._bar.pack_forget()
+            self._view.yview_moveto(0)
 
     def clear(self) -> None:
         self._items.clear()
         self._doc = 0
-        self._paint()
+        self.refresh(reset=True)
+        self._view.yview_moveto(0)
+
+    def finish(self) -> None:
+        """The run is over: every task still shown as running is complete."""
+        for key, (label, state, text) in self._items.items():
+            if state != "done":
+                self._items[key] = (label, "done", text)
+        self.refresh()
 
     def event(self, page: Optional[int], state: str, text: str) -> None:
-        """One engine activity event: a page's line (``Page N: ...``) is updated in place; a
-        document-wide step (page None) opens a line that its next "done" event finishes."""
-        if page is not None:
-            self.update_item(("page", page), f"Page {page}", state, text)
-            return
-        open_key = ("doc", self._doc)
-        is_open = open_key in self._items and self._items[open_key][1] != "done"
-        if state == "done" and is_open:
-            self.update_item(open_key, "", state, text)
-            return
-        if is_open:  # the next step has started: the previous one is finished
-            self._items[open_key][1] = "done"
-        self._doc += 1
-        self.update_item(("doc", self._doc), "", state, text)
+        """Record one engine event; the queue consumer refreshes once per batch."""
+        if page is None:
+            current = self._items.get((self._doc, None))
+            if state != "done" or current is None or current[1] == "done":
+                if current is not None and current[1] != "done":
+                    self._items[self._doc, None] = ("", "done", current[2])
+                self._doc += 1
+        key = (self._doc, page)
+        self._items[key] = (f"Page {page}" if page is not None else "", state, text)
 
-    def update_item(self, key, label: str, state: str, text: str) -> None:
-        if key in self._items:
-            self._items[key][1:] = [state, text]
-        else:
-            self._items[key] = [label, state, text]
-        self._paint()
+    def _shown(self) -> list[tuple[str, str, str, int]]:
+        docs: dict[int, list] = {}
+        for (doc, page), item in self._items.items():
+            entry = docs.setdefault(doc, [None, []])
+            if page is None:
+                entry[0] = item
+            else:
+                entry[1].append((page, item))
+        shown = []
+        for doc in sorted(docs):
+            phase, children = docs[doc]
+            if phase is not None:
+                shown.append((*phase, 0))
+            indent = 18 if phase is not None else 0
+            # finished pages in page order, the pages still being read under them: the view follows
+            # the bottom, so every page a parallel reader is on stays in sight (a slow page would
+            # otherwise scroll away above the fast ones, and reading looks one page at a time)
+            for _page, (label, state, text) in sorted(children, key=lambda c: (c[1][1] != "done", c[0])):
+                first, *details = text.split("\n")
+                shown.append((label, state, first, indent))
+                shown.extend(("", "note", detail, indent + 26) for detail in details if detail.strip())
+        return shown
 
-    def _shown(self) -> list:
-        items = list(self._items.values())
-        if len(items) <= self._n:
-            return items
-        # keep every running item in view; finished ones fill the rest, latest first
-        running = [i for i in items if i[1] != "done"][-self._n:]
-        done = [i for i in items if i[1] == "done"]
-        room = self._n - len(running)
-        keep = {id(i) for i in running + (done[-room:] if room > 0 else [])}
-        return [i for i in items if id(i) in keep]
-
-    def _paint(self) -> None:
+    def refresh(self, reset: bool = False) -> None:
         shown = self._shown()
+        follow = self._view.yview()[1] >= 0.999
+        while len(self._rows) < len(shown):
+            self._add_row()
+        self._count = len(shown)
+        self._set_height(self._count)
+        rows = []
         for k, (icon, text) in enumerate(self._rows):
             if k < len(shown):
-                label, state, msg = shown[k]
-                text.configure(text=f"{label}: {msg}" if label else msg,
-                               fg=TOKENS["disabled_fg"] if state == "done" else TOKENS["muted"])
-                if state == "done":
-                    icon.configure(image=self._check)
+                label, state, msg, indent = shown[k]
+                display = (state, f"{label}: {msg}" if label else msg, indent)
             else:
-                text.configure(text="")
-                icon.configure(image=self._blank)
-        if any(s[1] != "done" for s in shown):
-            if self._job is None:
-                self._tick()
-        elif self._job is not None:
-            self.after_cancel(self._job)
-            self._job = None
-
-    def _tick(self) -> None:
-        if not self.winfo_exists():
-            self._job = None
-            return
-        frame = self._spin[int((time.monotonic() - self._t0) * len(self._spin)) % len(self._spin)]
-        for (icon, _t), item in zip(self._rows, self._shown()):
-            if item[1] != "done":
-                icon.configure(image=frame)
-        self._job = self.after(33, self._tick)
+                display = ("", "", 0)
+            rows.append((icon, text, *display, reset or display != self._displayed[k]))
+            self._displayed[k] = display
+        self.tk.call("::scan_comet::paint", self._view._w, tuple(rows), self._spin,
+                     str(self._check), str(self._blank), TOKENS["disabled_fg"], TOKENS["muted"], int(reset), self.WIDTH)
+        if follow:
+            self._view.yview_moveto(1.0)
 
 
 def progress_image(width: int, fraction: float, t: float, bg: str, height: int = 6, glow_room: int = 0) -> Image.Image:
@@ -601,15 +785,13 @@ proc _tick {} {
         $c create rectangle $a 158 $b 160 -fill [_mix @surface@ @accent@ [expr {1.0-abs(2*$u-1)}]] -width 0 -tags anim
     }
     if {$_cur ne ""} {
+        global _comet
         set y [expr {206 + 18*[llength $_log]}]
-        set head [expr {-fmod($t*360.0, 360.0)}]
-        set step [expr {270.0/28}]
-        for {set k 0} {$k < 28} {incr k} {
-            set q [expr {($k+1.0)/28}]
-            $c create arc 38 [expr {$y+3}] 47 [expr {$y+12}] -style arc -start [expr {$head + 270.0 - ($k+1)*$step}] -extent [expr {$step+0.6}] -outline [_mix @bg@ @accent@ [expr {$q*$q}]] -width 2 -tags anim
-        }
+        set n [llength $_comet]
+        set frame [lindex $_comet [expr {int($t*$n) %% $n}]]
+        $c create image 36 [expr {$y+1}] -anchor nw -image $frame -tags anim
     }
-    after 30 _tick
+    after @comet_interval@ _tick
 }
 bind . <Button-1> {exit}
 bind . <Escape> {exit}
@@ -617,6 +799,18 @@ trace add variable status_text write _status
 set status_text "%(default_text)s"
 _tick
 """
+    # the splash's comet is the app's comet (pre-rendered frames), not Tk arcs: at this size those
+    # show the fading tail as separate dots
+    import base64
+    import io
+
+    frames = []
+    for img in comet_frames(13, T["bg"], frames=36):
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        frames.append(f"lappend _comet [image create photo -data {{{base64.b64encode(buf.getvalue()).decode()}}}]")
+    tcl = "set _comet {}\n" + "\n".join(frames) + "\n" + tcl
+    T.update(comet_interval=str(_COMET_INTERVAL_MS))
     for k, v in T.items():
         tcl = tcl.replace(f"@{k}@", v)
     return tcl
@@ -875,6 +1069,89 @@ def ask_overwrite(app: tk.Misc, info: AppInfo, ui, folder: Path) -> bool:
         win.grab_set()
     app.wait_window(win)
     return chosen[0]
+
+
+def confirm_cancel(app: tk.Misc, info: AppInfo, ui, cancel: Callable[[], None]) -> AppDialog:
+    win = AppDialog(app, info, ui, f"{info.name} - Cancel analysis")
+
+    def stop() -> None:
+        win.destroy()
+        cancel()
+
+    win.show(
+        "Cancel this run?",
+        "If saving has already started, the run may finish. Files already replaced "
+        "are not restored.",
+        [("Keep running", win.destroy), ("Cancel run", stop)],
+    )
+    win.bind("<Return>", lambda _e: win.destroy())
+    with contextlib.suppress(tk.TclError):
+        win.grab_set()
+    return win
+
+
+_JOB_RESULT = "__result__"
+
+
+def _job_main(target: Callable, conn, cancel, args: tuple) -> None:
+    parent = multiprocessing.parent_process()
+
+    def cancelled() -> bool:
+        # a closed or killed app must not leave the job (and its page readers) running
+        return cancel.is_set() or (parent is not None and not parent.is_alive())
+
+    try:
+        result = target(lambda kind, payload=None: conn.send((kind, payload)), cancelled, *args)
+    except BaseException:  # noqa: BLE001 -- the GUI must always get a final message
+        result = ("error", traceback.format_exc())
+    with contextlib.suppress(OSError):
+        conn.send((_JOB_RESULT, result))
+    conn.close()
+
+
+class JobProcess:
+    """Runs ``target(send, cancelled, *args) -> (kind, payload)`` in its own process, so the scan never
+    competes with Tk for the GUI's interpreter lock. ``send(kind, payload)`` messages and then the
+    returned (kind, payload) arrive in ``inbox``. ``target`` must be a module-level function."""
+
+    def __init__(self, target: Callable, args: tuple, inbox: queue.Queue) -> None:
+        ctx = multiprocessing.get_context("spawn")
+        self._cancel = ctx.Event()
+        receive, send = ctx.Pipe(duplex=False)
+        # not a daemon: the job starts its own page-reader processes
+        self._proc = ctx.Process(target=_job_main, args=(target, send, self._cancel, args), name="scan-job")
+        self._proc.start()
+        send.close()
+        threading.Thread(target=self._pump, args=(receive, inbox), daemon=True).start()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def cancelled(self) -> bool:
+        return self._cancel.is_set()
+
+    def stop(self, timeout: float = 3.0) -> None:
+        """The app is closing: ask the job to stop (it also stops its page readers), then end it."""
+        self._cancel.set()
+        self._proc.join(timeout)
+        if self._proc.is_alive():
+            self._proc.terminate()
+            self._proc.join(1.0)
+
+    def _pump(self, receive, inbox: queue.Queue) -> None:
+        result = None
+        with receive:
+            while True:
+                try:
+                    kind, payload = receive.recv()
+                except (EOFError, OSError):
+                    break
+                if kind == _JOB_RESULT:
+                    result = payload
+                else:
+                    inbox.put((kind, payload))
+        self._proc.join()
+        inbox.put(result or ("error", f"The scan process ended unexpectedly (exit code {self._proc.exitcode})."))
 
 
 class UpdateManager:
